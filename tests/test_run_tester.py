@@ -82,15 +82,23 @@ class TestRunTesterOneClick(unittest.TestCase):
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("mt5.symbols_get()", text)
         self.assertIn("mt5.symbol_info(name)", text)
-        # The official historical-data API: copy_rates_range with UTC datetimes
-        # (the old mt5.copy_rates() does not exist and failed natively).
+        # Explicit symbol selection with verification before history requests.
+        self.assertIn("mt5.symbol_select(", text)
+        # The official historical-data APIs: copy_rates_range with UTC
+        # datetimes plus the recent-bar availability probe.
         self.assertIn("mt5.copy_rates_range(", text)
+        self.assertIn("mt5.copy_rates_from_pos(", text)
         self.assertIn("as_utc(", text)
+        # Calendar-aware coverage: weekends/holidays do not false-fail, but
+        # genuine missing session data does; bounded varied sync strategies.
+        self.assertIn("coverage_report(", text)
+        self.assertIn("_trading_holidays(", text)
+        self.assertIn("tester_history_probe(", text)
         # Distinct broker contract specs are never treated as equivalent.
         self.assertIn("AMBIGUOUS XAUUSD SPECS", text)
         self.assertIn("refusing to treat different specs as equivalent", text)
         # Insufficient history blocks the run instead of running blind.
-        self.assertIn("history insufficient", text)
+        self.assertIn("insufficient bars inside the window", text)
         self.assertIn("XAUUSD@?", text)
 
     def test_zip_name_and_packaging(self):

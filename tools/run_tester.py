@@ -84,10 +84,17 @@ CONSERVATIVE_ABSTAIN_DEPOSIT = 500.0                 # $400-$1000: 2% cap must a
 REPORT_NAME_RE = re.compile(r'TRADER_VAL_[A-Za-z0-9_]+')
 SYMBOL_NAME_RE = re.compile(r'(?i)^XAUUSD@?$')
 
-# Historical-data sync: official copy_rates_range, UTC-aware, bounded retries.
+# Historical-data sync: official APIs, UTC-aware, calendar-aware coverage.
 MIN_HISTORY_BARS = 100
 HISTORY_TOLERANCE_S = 300          # 5-minute slack when comparing bar coverage
-HISTORY_MAX_ATTEMPTS = 3
+HISTORY_MAX_ATTEMPTS = 3           # bounded range attempts (each with a different strategy)
+HISTORY_PROBE_BARS = 5             # recent-bar availability probe (copy_rates_from_pos)
+HISTORY_SYNC_TIMEOUT_S = 120       # bounded synchronization polling budget
+HISTORY_SYNC_POLL_S = 10           # synchronization poll interval
+HISTORY_CHUNK_DAYS = 30            # sub-range chunk size for range requests
+HISTORY_MAX_INTRADAY_GAP_S = 12 * 3600   # >12 h gap inside trading time = missing data
+HISTORY_PROBE_MAX_MINUTES = 15     # bounded tester-only history probe run
+SYNC_DIAG_NAME = 'history_sync.json'
 
 PRESETS = {
     'default': ROOT / 'settings' / 'xauusd-default.set',
@@ -126,6 +133,139 @@ def parse_date(text):
 def as_utc(d):
     """Naive datetime -> UTC-aware. The MetaTrader5 API requires UTC datetimes."""
     return d if d.tzinfo is not None else d.replace(tzinfo=dt.timezone.utc)
+
+
+def _easter_monday(year):
+    """Easter Monday (UTC date) via the anonymous Gregorian algorithm."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(year, month, day) + dt.timedelta(days=1)
+
+
+def _trading_holidays(y1, y2):
+    """Common XAUUSD trading holidays (UTC midnights) for the window years.
+
+    Weekends are handled separately. These are the widely observed global
+    gold-market closures; broker-specific closures are covered by the
+    intraday-gap tolerance in coverage_report().
+    """
+    days = set()
+    for y in range(y1, y2 + 1):
+        days.add(dt.datetime(y, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        days.add(dt.datetime(y, 5, 1, tzinfo=dt.timezone.utc).timestamp())
+        days.add(dt.datetime(y, 12, 25, tzinfo=dt.timezone.utc).timestamp())
+        days.add(dt.datetime(y, 12, 26, tzinfo=dt.timezone.utc).timestamp())
+        good_friday = _easter_monday(y) - dt.timedelta(days=1)
+        days.add(dt.datetime(good_friday.year, good_friday.month, good_friday.day,
+                             tzinfo=dt.timezone.utc).timestamp())
+        days.add(dt.datetime(_easter_monday(y).year, _easter_monday(y).month,
+                             _easter_monday(y).day,
+                             tzinfo=dt.timezone.utc).timestamp())
+    return days
+
+
+def _is_non_trading_day(ts, holidays):
+    """True when the whole UTC day containing ts is a weekend or holiday."""
+    day = dt.datetime.fromtimestamp(ts, dt.timezone.utc).date()
+    day_start = dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone.utc).timestamp()
+    return day.weekday() >= 5 or int(day_start) in holidays
+
+
+def coverage_report(bars, from_ts, to_ts, holidays):
+    """Calendar-aware verification that the returned bars genuinely cover the window.
+
+    Weekends, common holidays and short broker session closures are NOT
+    failures. Genuine missing trading-session data IS a failure:
+      - any non-holiday weekday inside the window with zero bars;
+      - any gap between consecutive bars longer than the intraday tolerance
+        that is not fully explained by non-trading time;
+      - fewer than MIN_HISTORY_BARS bars inside the window.
+    """
+    raw_times = sorted(int(b[0]) for b in bars)
+    first_t, last_t = raw_times[0], raw_times[-1]
+    times = [t for t in raw_times
+             if from_ts - HISTORY_TOLERANCE_S <= t <= to_ts + HISTORY_TOLERANCE_S]
+    if not times:
+        return {
+            'ok': False, 'bar_count': 0, 'reason': 'no returned bars fall inside the requested window',
+            'first_bar_utc': dt.datetime.fromtimestamp(first_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'last_bar_utc': dt.datetime.fromtimestamp(last_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'first_bar_ts': first_t, 'last_bar_ts': last_t,
+            'missing_days': [], 'missing_gaps': [],
+        }
+    missing_days, missing_gaps = [], []
+    if len(times) < MIN_HISTORY_BARS:
+        return {
+            'ok': False, 'bar_count': len(times),
+            'reason': f'insufficient bars inside the window: {len(times)} < {MIN_HISTORY_BARS}',
+            'first_bar_utc': dt.datetime.fromtimestamp(first_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'last_bar_utc': dt.datetime.fromtimestamp(last_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'first_bar_ts': first_t, 'last_bar_ts': last_t,
+            'missing_days': [], 'missing_gaps': [],
+        }
+    # 1. Every non-holiday weekday intersecting the window must have bars.
+    d = dt.datetime.fromtimestamp(from_ts, dt.timezone.utc).date()
+    day_start = dt.datetime.combine(d, dt.time(), tzinfo=dt.timezone.utc).timestamp()
+    while day_start <= to_ts:
+        if not _is_non_trading_day(day_start, holidays):
+            if not any(day_start <= t <= day_start + 86400 for t in times):
+                missing_days.append(
+                    dt.datetime.fromtimestamp(day_start, dt.timezone.utc).strftime('%Y.%m.%d'))
+        day_start += 86400
+    # 2. Intra-window gaps must not contain a contiguous trading-time run
+    #    longer than the intraday tolerance. The gap span runs from the END
+    #    of bar a's interval to the start of bar b; weekends/holidays inside
+    #    the span (e.g. a Friday-evening + weekend closure) are fine.
+    for a, b in zip(times, times[1:]):
+        gap = b - a - HISTORY_TOLERANCE_S
+        if gap <= HISTORY_MAX_INTRADAY_GAP_S:
+            continue
+        trading_run_h = 0
+        for t in range(a + HISTORY_TOLERANCE_S, b, 3600):
+            if _is_non_trading_day(t, holidays):
+                trading_run_h = 0
+            else:
+                trading_run_h += 1
+                if trading_run_h * 3600 > HISTORY_MAX_INTRADAY_GAP_S:
+                    missing_gaps.append((a, b))
+                    break
+    return {
+        'ok': not missing_days and not missing_gaps,
+        'bar_count': len(times),
+        'first_bar_utc': dt.datetime.fromtimestamp(first_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+        'last_bar_utc': dt.datetime.fromtimestamp(last_t, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+        'first_bar_ts': first_t,
+        'last_bar_ts': last_t,
+        'missing_days': missing_days,
+        'missing_gaps': [(dt.datetime.fromtimestamp(a, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+                          dt.datetime.fromtimestamp(b, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'))
+                         for a, b in missing_gaps],
+    }
+
+
+def _write_sync_diag(run_dir, diag):
+    """Write the synchronization diagnostics IMMEDIATELY - before any guard abort."""
+    if run_dir is None:
+        return
+    try:
+        (run_dir / 'environment').mkdir(parents=True, exist_ok=True)
+        (run_dir / 'environment' / SYNC_DIAG_NAME).write_text(
+            json.dumps(diag, indent=2, ensure_ascii=False, default=str) + '\n',
+            encoding='utf-8')
+    except OSError:
+        pass
 
 
 def make_tester_ini(login, server, report_name, expert, preset, symbol,
@@ -195,11 +335,110 @@ def run_risk_safety_installer(terminal, data, run_dir, started):
     return ex5
 
 
-def resolve_xau_symbol(terminal, from_dt, to_dt):
-    """Resolve XAUUSD by exact name AND contract spec; never equate different specs.
+def _last_error_pair(mt5):
+    err = mt5.last_error()
+    return [err[0], str(err[1])] if err else None
 
-    Returns (symbol, candidates, history_bars, environment). Raises GuardFailure
-    (BLOCKED) when the symbol is missing, specs are ambiguous, or history is short.
+
+def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
+    """Bounded, varied chart-history synchronization via the OFFICIAL APIs.
+
+    Strategy (each attempt differs - never blind-repeat identical requests):
+      1. recent-bar availability probe (copy_rates_from_pos);
+      2. bounded polling: full-range request, then chunked sub-range requests
+         (the terminal downloads per chunk), then a full-range request again;
+      3. calendar-aware coverage verification after each attempt.
+    Returns (bars, coverage, diag). Never fabricates data.
+    """
+    from_utc, to_utc = as_utc(from_dt), as_utc(to_dt)
+    from_ts, to_ts = from_utc.timestamp(), to_utc.timestamp()
+    holidays = _trading_holidays(
+        dt.datetime.fromtimestamp(from_ts, dt.timezone.utc).year,
+        dt.datetime.fromtimestamp(to_ts, dt.timezone.utc).year)
+    # Stage 1: recent-bar availability probe (most recent bars).
+    probe = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M5, 0, HISTORY_PROBE_BARS)
+    diag['probes'].append({
+        'bars': 0 if probe is None else len(probe),
+        'last_bar_utc': (dt.datetime.fromtimestamp(int(probe[-1][0]),
+                                                   dt.timezone.utc).strftime('%Y.%m.%d %H:%M')
+                         if probe else None),
+        'last_error': _last_error_pair(mt5),
+    })
+    _write_sync_diag(run_dir, diag)
+    # Stage 2: bounded polling with varied range strategies.
+    deadline = time.monotonic() + HISTORY_SYNC_TIMEOUT_S
+    bars = None
+    for attempt in range(1, HISTORY_MAX_ATTEMPTS + 1):
+        if attempt == 2:
+            bars = _chunked_range_request(mt5, symbol, from_utc, to_utc, diag, attempt)
+        else:
+            bars = mt5.copy_rates_range(symbol, mt5.TIMEFRAME_M5, from_utc, to_utc)
+            diag['range_requests'].append({'attempt': attempt, 'strategy': 'full_range',
+                                           'bars': 0 if bars is None else len(bars),
+                                           'last_error': _last_error_pair(mt5)})
+        coverage = coverage_report(bars, from_ts, to_ts, holidays) if bars else None
+        if coverage is not None:
+            strategy = 'chunked_ranges' if attempt == 2 else 'full_range'
+            entry = {'attempt': attempt, 'strategy': strategy,
+                     'bars': coverage['bar_count'],
+                     'coverage_ok': bool(coverage['ok'])}
+            if not entry['coverage_ok']:
+                entry['missing_days'] = coverage['missing_days']
+                entry['missing_gaps'] = coverage['missing_gaps']
+            diag['attempts'].append(entry)
+            _write_sync_diag(run_dir, diag)
+            if entry['coverage_ok']:
+                return bars, coverage, diag
+        else:
+            diag['attempts'].append({'attempt': attempt,
+                                     'strategy': 'chunked_ranges' if attempt == 2 else 'full_range',
+                                     'bars': 0, 'coverage_ok': False})
+            _write_sync_diag(run_dir, diag)
+        if attempt < HISTORY_MAX_ATTEMPTS and time.monotonic() < deadline:
+            time.sleep(HISTORY_SYNC_POLL_S)
+    coverage = coverage_report(bars, from_ts, to_ts, holidays) if bars else {
+        'ok': False, 'bar_count': 0, 'first_bar_utc': None, 'last_bar_utc': None,
+        'first_bar_ts': None, 'last_bar_ts': None, 'missing_days': [], 'missing_gaps': []}
+    diag['last_error'] = _last_error_pair(mt5)
+    return bars, coverage, diag
+
+
+def _chunked_range_request(mt5, symbol, from_utc, to_utc, diag, attempt):
+    """Request the window as bounded sub-ranges; merge and de-duplicate by time."""
+    chunk_s = HISTORY_CHUNK_DAYS * 86400
+    from_ts, to_ts = int(from_utc.timestamp()), int(to_utc.timestamp())
+    merged, seen = [], set()
+    for start in range(from_ts, to_ts, chunk_s):
+        stop = min(start + chunk_s, to_ts)
+        bars = mt5.copy_rates_range(
+            symbol, mt5.TIMEFRAME_M5,
+            dt.datetime.fromtimestamp(start, dt.timezone.utc),
+            dt.datetime.fromtimestamp(stop, dt.timezone.utc))
+        diag['range_requests'].append({
+            'attempt': attempt, 'strategy': 'chunked_ranges',
+            'chunk_from_utc': dt.datetime.fromtimestamp(start, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'chunk_to_utc': dt.datetime.fromtimestamp(stop, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
+            'bars': 0 if bars is None else len(bars),
+            'last_error': _last_error_pair(mt5)})
+        if bars:
+            for b in bars:
+                t = int(b[0])
+                if t not in seen:
+                    seen.add(t)
+                    merged.append(b)
+    merged.sort(key=lambda b: b[0])
+    return merged or None
+
+
+def resolve_xau_symbol(terminal, from_dt, to_dt, run_dir=None):
+    """Resolve XAUUSD by exact name AND contract spec; select it explicitly.
+
+    Then synchronize chart history via the OFFICIAL MetaTrader5 APIs and verify
+    calendar-aware coverage. Returns (symbol, candidates, history_bars,
+    environment, coverage). Raises GuardFailure (BLOCKED) when the symbol is
+    missing, specs are ambiguous, or the symbol cannot be explicitly selected.
+    Coverage status is REPORTED, not raised: an isolated tester-only probe may
+    still synchronize the data (see tester_history_probe).
     """
     try:
         import MetaTrader5 as mt5
@@ -244,62 +483,160 @@ def resolve_xau_symbol(terminal, from_dt, to_dt):
                 'refusing to treat different specs as equivalent. Full evidence in '
                 'environment/symbol_specs.json' % len(groups))
         names = sorted(groups[next(iter(groups))])
-        symbol = 'XAUUSD' if 'XAUUSD' in names else names[0]
-        # Historical data via the OFFICIAL copy_rates_range API with UTC-aware
-        # datetimes. Bounded retries, explicit None/empty/short handling and
-        # last_error() diagnostics; the returned data must be well-formed and
-        # must actually cover the requested window.
-        from_utc, to_utc = as_utc(from_dt), as_utc(to_dt)
-        from_ts, to_ts = from_utc.timestamp(), to_utc.timestamp()
-        attempts = []
-        bars = None
-        for attempt in range(1, HISTORY_MAX_ATTEMPTS + 1):
-            # The official API returns an array of (time, open, high, low,
-            # close, tick_volume, spread, real_volume) tuples, or None on
-            # error. Index-based access only: tuples/numpy rows have no .time.
-            bars = mt5.copy_rates_range(symbol, mt5.TIMEFRAME_M5, from_utc, to_utc)
-            err = mt5.last_error()
-            attempts.append({'attempt': attempt,
-                             'bars': 0 if bars is None else len(bars),
-                             'last_error': [err[0], str(err[1])] if err else None})
-            if bars is not None and len(bars) > 0:
-                break
-            if attempt < HISTORY_MAX_ATTEMPTS:
-                time.sleep(2)
-        if bars is None or len(bars) == 0:
-            err = mt5.last_error()
-            raise GuardFailure('XAUUSD M5 history unavailable after %d attempts; '
-                               'last_error=%s; attempts=%s'
-                               % (HISTORY_MAX_ATTEMPTS,
-                                  [err[0], str(err[1])] if err else None, attempts))
-        history = len(bars)
-        if history < MIN_HISTORY_BARS:
-            raise GuardFailure(f'XAUUSD history insufficient for the requested window: '
-                               f'{history} M5 bars (need {MIN_HISTORY_BARS}); attempts={attempts}')
-        first_t, last_t = int(bars[0][0]), int(bars[-1][0])
-        covered = (first_t <= from_ts + HISTORY_TOLERANCE_S and
-                   last_t >= to_ts - HISTORY_TOLERANCE_S)
-        if not covered:
-            raise GuardFailure(
-                'XAUUSD history does not cover the requested window: '
-                f'first bar {dt.datetime.fromtimestamp(first_t, dt.timezone.utc):%Y.%m.%d %H:%M} UTC, '
-                f'last bar {dt.datetime.fromtimestamp(last_t, dt.timezone.utc):%Y.%m.%d %H:%M} UTC, '
-                f'window {from_utc:%Y.%m.%d %H:%M} - {to_utc:%Y.%m.%d %H:%M} UTC; attempts={attempts}')
+        # Prefer the previously validated WMMarkets symbol; never silently
+        # substitute a different contract.
+        if 'XAUUSD@' in names:
+            symbol, choice = 'XAUUSD@', 'previously validated WMMarkets symbol XAUUSD@'
+        elif 'XAUUSD' in names:
+            symbol, choice = 'XAUUSD', 'XAUUSD'
+        else:
+            symbol, choice = names[0], f'first spec-identical candidate {names[0]}'
+        diag = {
+            'selected_symbol': symbol,
+            'symbol_choice': choice,
+            'candidates': candidates,
+            'requested_window_utc': [f'{as_utc(from_dt):%Y.%m.%d %H:%M}',
+                                     f'{as_utc(to_dt):%Y.%m.%d %H:%M}'],
+            'attempts': [], 'probes': [], 'range_requests': [], 'last_error': None,
+        }
+        _write_sync_diag(run_dir, diag)
+        # 1. Explicitly select the resolved broker symbol and verify the result.
+        if mt5.symbol_select(symbol, True) is not True:
+            diag['symbol_select'] = 'FAILED'
+            diag['last_error'] = _last_error_pair(mt5)
+            _write_sync_diag(run_dir, diag)
+            raise GuardFailure(f'mt5.symbol_select({symbol}, True) failed; '
+                               f'last_error={diag["last_error"]}; see environment/{SYNC_DIAG_NAME}')
+        diag['symbol_select'] = 'OK'
+        selected_info = mt5.symbol_info(symbol)
+        if selected_info is None:
+            diag['symbol_select'] = 'OK but symbol_info(symbol) is None'
+            _write_sync_diag(run_dir, diag)
+            raise GuardFailure(f'Selected symbol {symbol} is not available after symbol_select')
+        diag['contract_spec'] = {
+            'digits': int(getattr(selected_info, 'digits', -1)),
+            'point': str(getattr(selected_info, 'point', '')),
+            'min_lot': float(getattr(selected_info, 'min_lot', -1.0)),
+            'volume_min': float(getattr(selected_info, 'volume_min', -1.0)),
+            'trade_stops_level': int(getattr(selected_info, 'trade_stops_level', -1)),
+            'enabled': bool(getattr(selected_info, 'enabled', False)),
+            'visible': bool(getattr(selected_info, 'visible', False)),
+        }
+        _write_sync_diag(run_dir, diag)
+        # 2. Terminal capability: the actual Max Bars limit (diagnostics only;
+        #    never blind-repeat requests that exceed it).
+        terminal_info = mt5.terminal_info()
+        diag['terminal'] = {
+            'max_bars': int(getattr(terminal_info, 'maxbars', -1)) if terminal_info else None,
+        }
+        _write_sync_diag(run_dir, diag)
+        # 3. Synchronize chart history (probe, poll, varied range strategies).
+        bars, coverage, diag = _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir)
+        history = coverage['bar_count']
         acct = mt5.account_info()
-        env = {
+        diag['account'] = {
             'server': str(getattr(acct, 'server', '') or ''),
             'trade_mode': int(getattr(acct, 'trade_mode', -1)),
             'currency': str(getattr(acct, 'currency', '') or ''),
             'leverage': int(getattr(acct, 'leverage', 0) or 0),
             'balance': float(getattr(acct, 'balance', 0.0) or 0.0),
             'equity': float(getattr(acct, 'equity', 0.0) or 0.0),
-            'history_bars_m5': history,
-            'history_first_bar_utc': f'{dt.datetime.fromtimestamp(first_t, dt.timezone.utc):%Y.%m.%d %H:%M}',
-            'history_last_bar_utc': f'{dt.datetime.fromtimestamp(last_t, dt.timezone.utc):%Y.%m.%d %H:%M}',
-            'history_window_utc': [f'{from_utc:%Y.%m.%d %H:%M}', f'{to_utc:%Y.%m.%d %H:%M}'],
-            'history_attempts': attempts,
         }
-        return symbol, candidates, history, env
+        diag['coverage'] = coverage
+        diag['returned_range_utc'] = ([coverage['first_bar_utc'], coverage['last_bar_utc']]
+                                      if coverage['bar_count'] else [])
+        _write_sync_diag(run_dir, diag)
+        env = {
+            'server': diag['account']['server'],
+            'trade_mode': diag['account']['trade_mode'],
+            'currency': diag['account']['currency'],
+            'leverage': diag['account']['leverage'],
+            'balance': diag['account']['balance'],
+            'equity': diag['account']['equity'],
+            'history_bars_m5': history,
+            'history_first_bar_utc': coverage['first_bar_utc'],
+            'history_last_bar_utc': coverage['last_bar_utc'],
+            'history_window_utc': diag['requested_window_utc'],
+            'history_attempts': diag['attempts'],
+            'history_source': 'chart_api',
+            'history_coverage_ok': coverage['ok'],
+        }
+        if not coverage['ok']:
+            env['history_missing_days'] = coverage['missing_days']
+            env['history_missing_gaps'] = coverage['missing_gaps']
+        return symbol, candidates, history, env, coverage
+    finally:
+        mt5.shutdown()
+
+
+def tester_history_probe(terminal, data, run_dir, stamp, symbol, login, server,
+                         from_dt, to_dt, minutes):
+    """Isolated tester-only history synchronization probe.
+
+    Runs ONE minimal Strategy Tester pass over the requested window with the
+    corrected EA (tester-only; chart EAs stay disabled, no live trading). The
+    tester downloads the historical data into the terminal's history database;
+    its report is discarded - this is synchronization, not a validation run.
+    Returns a diagnostics dict.
+    """
+    base = f'TRADER_VAL_HISTORY_PROBE_{stamp}'
+    ini = run_dir / f'private_{base}.ini'
+    sr.write_utf16(ini, make_tester_ini(login, server, base, CORRECTED_EXPERT,
+                                        PRESET_INSTALL_NAMES['default'], symbol,
+                                        HEALTHY_DEPOSIT, from_dt, to_dt))
+    clear_report(data, base)
+    (common_files() / EQUITY_LOG).unlink(missing_ok=True)
+    set_tester_tab_graph(data)
+    if not close_terminal(terminal, wait_s=120):
+        raise GuardFailure('Running DEMO MT5 could not close gracefully for the '
+                           'history probe; no forced shutdown')
+    start, status = run_tester_pass(terminal, ini, minutes, 'history probe')
+    htm = data / f'{base}.htm'
+    fresh = status == 'done' and htm.is_file() and htm.stat().st_mtime >= start - 3
+    out = run_dir / 'runs' / 'history_probe'
+    out.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        try:
+            sr.copy_report(data, terminal, base, out, start)
+        except GuardFailure:
+            pass
+    return {'report_base': base, 'status': status, 'report_fresh': fresh,
+            'model': MODEL, 'expert': CORRECTED_EXPERT,
+            'preset': PRESET_INSTALL_NAMES['default'], 'minutes': minutes}
+
+
+def recheck_history_after_probe(terminal, symbol, from_dt, to_dt, run_dir):
+    """Re-verify chart-history coverage after the tester probe (terminal reopened).
+
+    Returns (coverage, env_update). Distinguishes tester-probe availability
+    from the earlier chart-API availability.
+    """
+    try:
+        import MetaTrader5 as mt5
+    except ImportError as exc:
+        raise GuardFailure('MetaTrader5 Python package missing. Run: '
+                           'py -3 -m pip install MetaTrader5') from exc
+    if not mt5.initialize(path=str(terminal), timeout=30000):
+        raise GuardFailure('Could not re-initialize the MetaTrader5 API for the history re-check')
+    try:
+        diag = {'selected_symbol': symbol, 'recheck_after_probe': True,
+                'requested_window_utc': [f'{as_utc(from_dt):%Y.%m.%d %H:%M}',
+                                         f'{as_utc(to_dt):%Y.%m.%d %H:%M}'],
+                'attempts': [], 'probes': [], 'range_requests': [], 'last_error': None}
+        bars, coverage, diag = _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir)
+        _write_sync_diag(run_dir, diag)
+        env = {
+            'history_bars_m5': coverage['bar_count'],
+            'history_first_bar_utc': coverage['first_bar_utc'],
+            'history_last_bar_utc': coverage['last_bar_utc'],
+            'history_attempts': diag['attempts'],
+            'history_source': 'tester_probe',
+            'history_coverage_ok': coverage['ok'],
+        }
+        if not coverage['ok']:
+            env['history_missing_days'] = coverage['missing_days']
+            env['history_missing_gaps'] = coverage['missing_gaps']
+        return coverage, env
     finally:
         mt5.shutdown()
 
@@ -480,16 +817,20 @@ def run(args):
 
         note('[3/8] Resolving XAUUSD symbol, contract specs and M5 history...')
         from_dt, to_dt = parse_date(args.from_date), parse_date(args.to_date)
-        symbol, candidates, history, env = resolve_xau_symbol(terminal, from_dt, to_dt)
+        symbol, candidates, history, env, coverage = resolve_xau_symbol(
+            terminal, from_dt, to_dt, run_dir)
+        history_coverage_ok = coverage['ok']
         state['symbol'] = symbol
         state['symbol_candidates'] = candidates
         state['environment'] = env
+        state['history_coverage'] = coverage
         (run_dir / 'environment').mkdir(exist_ok=True)
         (run_dir / 'environment' / 'symbol_specs.json').write_text(
             json.dumps({'selected': symbol, 'candidates': candidates,
                         'environment': env}, indent=2), encoding='utf-8')
         note(f'PASS: XAUUSD resolved as {symbol} ({history} M5 bars, '
-             f'{len(candidates)} spec-identical candidate(s)).')
+             f'{len(candidates)} spec-identical candidate(s)); '
+             f'chart-history coverage {"complete" if history_coverage_ok else "INCOMPLETE"}.')
 
         note('[4/8] Installing the exact existing SET files (hash-pinned)...')
         for key, src in PRESETS.items():
@@ -514,6 +855,36 @@ def run(args):
         state['fingerprints']['control_mq5'] = sha256(
             data / 'MQL5' / 'Experts' / 'TraderResearch' / 'nyao_scalper_control.mq5')
         note('PASS: original EA compiled tester-only (cannot run on a chart).')
+
+        if not history_coverage_ok:
+            # Chart-history availability differs from Strategy Tester
+            # historical-data availability: run ONE isolated tester-only probe
+            # (tester downloads the history), then re-verify actual coverage.
+            note('  Chart-history coverage incomplete; running an isolated '
+                 'tester-only history synchronization probe...')
+            probe_diag = tester_history_probe(
+                terminal, data, run_dir, stamp, symbol, login, server, from_dt, to_dt,
+                min(args.max_minutes, HISTORY_PROBE_MAX_MINUTES))
+            state['history_probe'] = probe_diag
+            env['history_probe'] = probe_diag
+            state['environment'] = env
+            if was_running and not auto_started:
+                reopen_terminal(terminal)
+            coverage, env_update = recheck_history_after_probe(
+                terminal, symbol, from_dt, to_dt, run_dir)
+            env.update(env_update)
+            state['environment'] = env
+            state['history_coverage'] = coverage
+            history_coverage_ok = coverage['ok']
+            if history_coverage_ok:
+                note(f'  PASS: history synchronized via the isolated tester-only '
+                     f'probe ({coverage["bar_count"]} M5 bars).')
+            else:
+                raise GuardFailure(
+                    'XAUUSD M5 history could not be synchronized even after the '
+                    'isolated tester-only probe; missing days=%s, missing gaps=%s; '
+                    'full diagnostics in environment/%s'
+                    % (coverage['missing_days'], coverage['missing_gaps'], SYNC_DIAG_NAME))
 
         note('[7/8] Running the validation matrix (tester-only, /config, ShutdownTerminal)...')
         if not close_terminal(terminal, wait_s=120):
