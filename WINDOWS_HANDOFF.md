@@ -1,126 +1,89 @@
-# Trader — Exact Windows Handoff (native validation)
+# Trader — Windows validation handoff (one-click)
 
-**For:** the owner, on a Windows machine with the WMMarkets **DEMO** MT5 terminal and the pinned
-historical data already used by the existing reports.
+**For:** the owner, on a Windows machine with the WMMarkets **DEMO** MT5 terminal installed.
 
-**What this is:** the single, exact sequence to complete the remaining native validation, reusing
-the existing installers and Strategy Tester workflow. No new system, no new scripts, no duplicated
-work. **LIVE remains unauthorized until these pass and the owner explicitly approves.**
-
-**Precondition:** `git pull --ff-only origin arena/40a85786-trader` (or the PR merge), then open the
-WMMarkets DEMO MT5 manually once and confirm the account is connected.
-
----
-
-## Step 1 — Compile the corrected EA (action 3 of the task)
+**The whole workflow is one action:**
 
 ```
-INSTALL_RISK_SAFETY.bat
+RUN_TESTER.bat
 ```
 
-This runs `tools\install_risk_safety.ps1`, which hash-verifies the vendor source, the corrected
-variant and the profile, then compiles `nyao_scalper_failclosed.mq5` with MetaEditor. **The installer
-now requires and reports all five conditions before success:**
+The runner detects the MT5 terminal, MetaEditor and data folder, verifies the DEMO
+environment, resolves and spec-checks XAUUSD, compiles both EAs through the validated
+installers, runs the full Strategy Tester matrix with no GUI interaction, analyses every
+result, and writes **one** file: `TRADER_VALIDATION_RESULTS.zip` (its folder opens
+automatically). Upload that single ZIP. **No manual MT5 configuration, no screenshots,
+no parameter changes. LIVE trading stays disabled throughout.**
 
-- **0 compilation errors**
-- **0 compilation warnings**
-- **a fresh compile log** (rewritten by MetaEditor during this run — a stale log from an earlier
-  compile fails closed)
-- **a fresh EX5** (`nyao_scalper_failclosed.ex5` written during this run)
-- **a valid compilation receipt** (`local_runs\risk_safety\<timestamp>\receipt.json`, read back and
-  field-validated, including the log's hash and freshness)
+**Precondition:** `git pull --ff-only origin main`, then — only if the terminal has never
+been opened — open the WMMarkets DEMO MT5 once and confirm the account is connected. The
+runner itself performs every subsequent check and will report precisely what is missing.
 
-If any condition fails, it stops and writes the compile log to `local_runs\risk_safety\<timestamp>\`.
-The original `nyao_scalper.ex5` is never touched.
+## What the runner validates (all tester-only, historical)
 
-Note: MetaEditor's process exit code is printed for transparency only — it counts the number of
-files compiled successfully, so a clean single-file compile returns **1**. It is recorded in the
-receipt but is never used as the verdict; the five conditions above decide.
+1. **Environment** — exactly one MT5 installation detected; safe preflight launch with
+   chart EAs disabled (`Enabled=0`, `AllowLiveTrading=0`); DEMO account mode, flat account
+   and broker verified via the MetaTrader5 API with bounded retries.
+2. **Symbol** — XAUUSD resolved by exact name **and** contract spec (digits, point, min
+   lot, stop level). Different broker specs are never treated as equivalent: ambiguous
+   specs **BLOCK** the run with full evidence. M5 history must cover the window.
+3. **Compilation** — the corrected EA via the validated fail-closed installer
+   (`INSTALL_RISK_SAFETY.bat` engine: 0 errors, 0 warnings, fresh log, fresh EX5,
+   receipt cross-checked); the original EA as a **tester-only guarded control** (it cannot
+   run on a chart). Receipts and logs go into the ZIP.
+4. **Parity** — original vs corrected under identical conditions; the deal ledger and
+   summary must match exactly (the gate must not fire on a healthy symbol).
+5. **Risk behaviour** — tiny deposit: the corrected EA must **abstain** (0 trades);
+   healthy deposit: it must trade (the gate must not over-block); the original at a tiny
+   deposit demonstrates the fail-open defect it fixes (evidence only).
+6. **Comparisons** — ER0.00 vs ER0.15 (identical fixed-lot inputs, one variable);
+   default vs conservative profile (same strategy, two risk-limit inputs).
 
-## Step 2 — Original vs corrected behavioral parity (task action 5)
+Every test gets a **PASS / FAIL / BLOCKED** verdict in `verdicts.json` and the executive
+summary. A run that cannot genuinely execute is **BLOCKED with its evidence** — nothing is
+fabricated, and a missing report is never treated as success. The final recommendation is
+evidence-based and always keeps the prospective DEMO stage separately authorized.
 
-Run both EAs in the **manual** Strategy Tester (`Ctrl+R`) with **identical** settings:
+## Root cause of the previous `/config` hang (resolved)
 
-| Setting | Value |
-|---|---|
-| Expert A (control) | `Trader\nyao_scalper` |
-| Expert B (corrected) | `TraderResearch\nyao_scalper_failclosed` |
-| Symbol / period | `XAUUSD@` / M5 |
-| Dates | one month (e.g. 2026-06-01 to 2026-06-30) |
-| Modeling | Every tick based on real ticks |
-| Deposit / leverage | USD 3,000 / 1:100 |
-| Optimization / Forward | Off / No |
-| Inputs (BOTH) | Load `Trader_RISK_SAFETY_DEFAULT.set` (= shipped default) |
+The old automatic launch started the terminal with a tester config **before** the DEMO
+session had synchronized with the trade server and selected the symbol — the tester began
+with "not synchronized with trade server / cannot select symbol in Market Watch" (see the
+repo's own `RUN_TESTER.bat` diagnostic history and `tools/diagnose_mt5.ps1`). The runner
+does not repeat that: it verifies connectivity, account and symbol **first**, closes the
+terminal gracefully, then launches each tester pass via `/config` with
+`ShutdownTerminal=1`, a per-run timeout, one bounded retry, and fresh-report verification.
+Unrelated terminals are never touched or killed.
 
-**Acceptance:** on a healthy, synchronized symbol the gate must **not** fire and the two runs must
-match on entries, exits, lot sizes, trade count, profit and drawdown. A divergence means the gate is
-firing unexpectedly — stop and inspect the Journal for `[RISK SIZING] Entry skipped: symbol tick
-metadata not ready`. Save both full HTML reports.
+## Manual fallback (only if the runner reports a blocked environment)
 
-## Step 3 — Fail-closed risk-safety verification (task action 6)
+The runner's ZIP states exactly which check blocked. If a step must be run manually, the
+exact parameters the runner uses are the ones documented below — they are the same frozen
+presets and acceptance criteria, no tuning:
 
-Confirm the abstention paths behave at runtime (the static tests prove the code; this proves the
-runtime). Use the same tester setup:
-
-- **Missing/invalid risk metadata blocks entries** — with `RiskPerTradePct>0`, a symbol whose tick
-  metadata is not ready must produce `[RISK SIZING] Entry skipped: symbol tick metadata not ready`
-  and **no new entries** (the corrected gate).
-- **Minimum lot exceeds the risk budget** — on a small deposit (e.g. USD 200) with the default
-  profile, expect `[RISK SIZING] No new trades` / skipped entries: the robot **abstains, never
-  forces a trade**.
-- **Insufficient capital / invalid stop distance** — confirm the existing skip logs
-  (`[ENTRY SKIPPED] SL distance ...`) still fire; these paths are unchanged by the fix.
-
-## Step 4 — Two separate, single-variable comparisons
-
-These are **two different comparisons with different variables**. Do not mix them: one isolates a
-**strategy** change (the efficiency threshold), the other isolates a **position-sizing / risk-limit**
-change. Both reuse existing frozen presets — **no parameter changes, no optimization**.
-
-### Comparison A — Strategy variable: efficiency threshold ER0.00 vs ER0.15
-
-Both presets are **fixed-lot** (`BaseLotSize=0.01`, `RiskPerTradePct=0`) and differ in **exactly one
-input**: `MinEfficiencyToTrade`. This isolates the strategy variable.
-
-| Preset | `MinEfficiencyToTrade` | Role |
-|---|---|---|
-| `research\entry_quality\Trader_ENTRY_GATE_FIXED001.set` | 0.00 | Control |
-| `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` | 0.15 | Frozen comparison |
-
-Run each on XAUUSD M5, real ticks, identical period/deposit/leverage, and record trade count, net,
-PF, drawdown, win rate. **Do not tune the 0.15 threshold** — it is frozen. Any difference is the
-efficiency filter's effect, not a risk-sizing effect (both use fixed lots).
-
-### Comparison B — Position-sizing variable: default vs conservative risk profile
-
-Both profiles use the **same gold M5 strategy** (identical entries, exits, indicators) and differ in
-**exactly two risk-limit inputs**: `MaxOpenOrders` and `MaxRiskPerTradePct`. This isolates the
-position-sizing / exposure variable — it is **not** a strategy change.
-
-| Profile | `MaxOpenOrders` | `MaxRiskPerTradePct` | Worst-case exposure |
-|---|---:|---:|---:|
-| `settings\xauusd-default.set` | 2 | 5.0 | 10% (only on a $400 account) |
-| `settings\xauusd-conservative.set` | 1 | 2.0 | 2% |
-
-Run each on XAUUSD M5, real ticks, identical period/deposit/leverage, and compare trade count, net,
-PF, drawdown. The conservative profile trades **fewer/smaller** positions by design; a lower return
-with lower exposure is the expected, intended trade-off — not a strategy regression.
-
-## Step 5 — Prospective DEMO (the only path to "validated")
-
-Pre-register one forward-dated, **unseen** DEMO window (e.g. from the next broker-server date).
-Run the **primary candidate** — gold M5, `settings\xauusd-default.set` (or the conservative
-`settings\xauusd-conservative.set` for bounded exposure) on the **corrected** EA. Record entries,
-exits, P&L, drawdown and any `[RISK SIZING]` messages. This, plus Steps 1–4 passing, is the
-evidence that supports any generalization claim. **No live trading without explicit owner approval
-after this.**
-
----
+- **Compile:** `INSTALL_RISK_SAFETY.bat` (0 errors, 0 warnings, fresh log, fresh EX5,
+  valid receipt). MetaEditor's exit code is informational only — a clean single-file
+  compile returns **1**; the five conditions above decide.
+- **Parity:** original control vs `TraderResearch\nyao_scalper_failclosed`, XAUUSD M5,
+  real ticks, identical `Trader_RISK_SAFETY_DEFAULT.set`, deposit USD 3,000 / 1:100. The
+  two runs must match on entries, exits, lots, trade count, profit and drawdown.
+- **Risk behaviour:** tiny deposit (e.g. USD 100–200) with the default profile → expect
+  abstention (`[RISK SIZING]` skip messages, no trades); healthy deposit → trades.
+- **Comparison A (strategy):** `research\entry_quality\Trader_ENTRY_GATE_FIXED001.set`
+  (ER0.00) vs `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` (ER0.15) — fixed-lot,
+  differing in exactly `MinEfficiencyToTrade`. Frozen; do not tune.
+- **Comparison B (sizing):** `settings\xauusd-default.set` vs
+  `settings\xauusd-conservative.set` — same strategy, differing in exactly
+  `MaxOpenOrders` and `MaxRiskPerTradePct`.
+- **Prospective DEMO:** a separate, explicitly authorized, forward-dated unseen window on
+  the primary candidate. Historical backtest results are **not** prospective DEMO
+  performance; no live trading without explicit owner approval after that stage passes.
 
 ## What is NOT claimed
 
-- Static tests (78/78 passing) prove source and arithmetic integrity **only**. They do **not** prove
-  compilation, runtime behavior, broker execution, or profit.
-- The +229.8% "Gold + USDJPY" figure is an arithmetic sum of independent monthly runs, **not** a
-  verified shared-capital portfolio (see `STRATEGY_RECOMMENDATION.md`).
-- No runtime risk path has been validated until Steps 1–3 pass on native MT5.
+- Static tests and this runner prove **historical tester behaviour** only. They do **not**
+  prove broker execution quality, slippage, or profitability.
+- The +229.8% "Gold + USDJPY" figure is an arithmetic sum of independent monthly runs,
+  **not** a verified shared-capital portfolio (see `STRATEGY_RECOMMENDATION.md`).
+- No runtime risk path is validated until the native runs above pass, and live trading
+  remains unauthorized regardless.
