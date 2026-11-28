@@ -33,6 +33,10 @@ now requires and reports all five conditions before success:**
 If any condition fails, it stops and writes the compile log to `local_runs\risk_safety\<timestamp>\`.
 The original `nyao_scalper.ex5` is never touched.
 
+Note: MetaEditor's process exit code is printed for transparency only — it counts the number of
+files compiled successfully, so a clean single-file compile returns **1**. It is recorded in the
+receipt but is never used as the verdict; the five conditions above decide.
+
 ## Step 2 — Original vs corrected behavioral parity (task action 5)
 
 Run both EAs in the **manual** Strategy Tester (`Ctrl+R`) with **identical** settings:

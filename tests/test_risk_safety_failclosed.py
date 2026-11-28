@@ -166,6 +166,23 @@ class TestRiskSafetyFailClosed(unittest.TestCase):
         # Log freshness is checked with the same compile-window tolerance as the EX5.
         self.assertIn("LastWriteTime -ge $compileStart.AddSeconds(-3)", install)
 
+    def test_installer_accepts_clean_compile_with_metaeditor_exit_code_1(self):
+        # Native defect: MetaEditor returns exit code 1 for a clean single-file compile
+        # (its CLI exit code counts files compiled successfully, not errors). The installer
+        # must record the exit code as informational and decide from the explicit compilation
+        # evidence (0 errors / 0 warnings / fresh log / fresh EX5) instead of rejecting on it.
+        install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("$process.ExitCode -ne 0", install)
+        self.assertIn("$exitCode = $process.ExitCode", install)
+        self.assertIn("MetaEditor exit code (informational):", install)
+        # The exit code is recorded in the receipt and cross-checked against the process result.
+        self.assertIn("metaeditor_exit_code = $exitCode", install)
+        self.assertIn("'metaeditor_exit_code'", install)
+        self.assertIn("[int]$readBack.metaeditor_exit_code -eq $exitCode", install)
+        # All fail-closed evidence gates remain in force.
+        self.assertIn("$errorCount -ne 0 -or $warningCount -ne 0", install)
+        self.assertIn("-not $logFresh -or -not $ex5Fresh", install)
+
     def test_variant_does_not_alter_any_other_trading_logic(self):
         # The only structural change is the gate: no new indicators, entries,
         # exits or sizing formulas were introduced.
