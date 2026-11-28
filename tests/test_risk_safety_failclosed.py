@@ -99,6 +99,24 @@ class TestRiskSafetyFailClosed(unittest.TestCase):
         self.assertNotIn("Stop-Process", install)
         self.assertNotIn("-LaunchTester", launcher)
 
+    def test_installer_requires_zero_errors_zero_warnings_fresh_ex5_and_receipt(self):
+        # Action 2: the installer must explicitly gate on all four conditions.
+        install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
+        # Zero errors and zero warnings are parsed from the compile log and enforced.
+        self.assertIn("$errorCount = 0", install)
+        self.assertIn("$warningCount = 0", install)
+        self.assertIn("if ($logText -match '(?im)\\b(\\d+)\\s+errors?\\b')", install)
+        self.assertIn("if ($logText -match '(?im)\\b(\\d+)\\s+warnings?\\b')", install)
+        self.assertIn("$errorCount -ne 0 -or $warningCount -ne 0", install)
+        # Fresh EX5 (written during this run) is required.
+        self.assertIn("$ex5Fresh", install)
+        self.assertIn("fresh_ex5=", install)
+        # A valid compilation receipt is written and validated before success.
+        self.assertIn("receipt.json", install)
+        self.assertIn("SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED", install)
+        self.assertIn("$receiptOk", install)
+        self.assertIn("Valid compilation receipt written", install)
+
     def test_variant_does_not_alter_any_other_trading_logic(self):
         # The only structural change is the gate: no new indicators, entries,
         # exits or sizing formulas were introduced.
@@ -185,6 +203,47 @@ class TestRiskSizingAbstentionMatrix(unittest.TestCase):
         limit = self.variant[start:end]
         self.assertIn("if(!ApplyRiskSizing(currentLot, slPts * (1 + cpSkips)))", limit)
         self.assertIn("LockOrderSend(false);", limit)
+
+
+class TestConservativeRiskProfile(unittest.TestCase):
+    """Action 3: the conservative profile bounds total simultaneous exposure.
+    It must differ from the shipped default ONLY in the two risk-limit inputs."""
+
+    DEFAULT = ROOT / "settings" / "xauusd-default.set"
+    CONSERVATIVE = ROOT / "settings" / "xauusd-conservative.set"
+
+    def _inputs(self, path):
+        import re
+        raw = path.read_text(encoding="utf-8-sig")
+        return dict(re.findall(r"(?m)^([A-Za-z_]\w*)=([^\r\n]*)\r?$", raw))
+
+    def test_only_two_risk_limits_changed(self):
+        a, b = self._inputs(self.DEFAULT), self._inputs(self.CONSERVATIVE)
+        self.assertEqual(len(a), 172)
+        self.assertEqual(set(a), set(b))
+        changed = {k: (a[k], b[k]) for k in a if a[k] != b[k]}
+        self.assertEqual(changed, {
+            "MaxOpenOrders": ("2", "1"),
+            "MaxRiskPerTradePct": ("5.0", "2.0"),
+        })
+
+    def test_conservative_bounds_worst_case_exposure(self):
+        # One position at a time, 2% cap -> worst-case simultaneous exposure 2%.
+        b = self._inputs(self.CONSERVATIVE)
+        self.assertEqual(b["MaxOpenOrders"], "1")
+        self.assertEqual(b["MaxRiskPerTradePct"], "2.0")
+        # Target risk and the fail-closed abstention logic are unchanged.
+        self.assertEqual(b["RiskPerTradePct"], "1.25")
+        self.assertEqual(b["EnableHedgeChain"], "false")
+
+    def test_conservative_keeps_abstention_paths(self):
+        # The conservative profile still relies on the same risk-sizing abstention:
+        # a minimum lot that exceeds the cap must block the entry, never force a trade.
+        b = self._inputs(self.CONSERVATIVE)
+        self.assertEqual(b["BaseLotSize"], "0.01")
+        self.assertEqual(b["MaxLotSize"], "0.05")
+        self.assertEqual(b["SLInputType"], "2")
+        self.assertEqual(b["SLValue"], "20000")
 
 
 if __name__ == "__main__":

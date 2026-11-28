@@ -1,0 +1,99 @@
+# Trader — Exact Windows Handoff (native validation)
+
+**For:** the owner, on a Windows machine with the WMMarkets **DEMO** MT5 terminal and the pinned
+historical data already used by the existing reports.
+
+**What this is:** the single, exact sequence to complete the remaining native validation, reusing
+the existing installers and Strategy Tester workflow. No new system, no new scripts, no duplicated
+work. **LIVE remains unauthorized until these pass and the owner explicitly approves.**
+
+**Precondition:** `git pull --ff-only origin arena/40a85786-trader` (or the PR merge), then open the
+WMMarkets DEMO MT5 manually once and confirm the account is connected.
+
+---
+
+## Step 1 — Compile the corrected EA (action 3 of the task)
+
+```
+INSTALL_RISK_SAFETY.bat
+```
+
+This runs `tools\install_risk_safety.ps1`, which hash-verifies the vendor source, the corrected
+variant and the profile, then compiles `nyao_scalper_failclosed.mq5` with MetaEditor. **The installer
+now requires and reports all four conditions before success:**
+
+- **0 compilation errors**
+- **0 compilation warnings**
+- **a fresh EX5** (`nyao_scalper_failclosed.ex5` written during this run)
+- **a valid compilation receipt** (`local_runs\risk_safety\<timestamp>\receipt.json`, read back and
+  field-validated)
+
+If any condition fails, it stops and writes the compile log to `local_runs\risk_safety\<timestamp>\`.
+The original `nyao_scalper.ex5` is never touched.
+
+## Step 2 — Original vs corrected behavioral parity (task action 5)
+
+Run both EAs in the **manual** Strategy Tester (`Ctrl+R`) with **identical** settings:
+
+| Setting | Value |
+|---|---|
+| Expert A (control) | `Trader\nyao_scalper` |
+| Expert B (corrected) | `TraderResearch\nyao_scalper_failclosed` |
+| Symbol / period | `XAUUSD@` / M5 |
+| Dates | one month (e.g. 2026-06-01 to 2026-06-30) |
+| Modeling | Every tick based on real ticks |
+| Deposit / leverage | USD 3,000 / 1:100 |
+| Optimization / Forward | Off / No |
+| Inputs (BOTH) | Load `Trader_RISK_SAFETY_DEFAULT.set` (= shipped default) |
+
+**Acceptance:** on a healthy, synchronized symbol the gate must **not** fire and the two runs must
+match on entries, exits, lot sizes, trade count, profit and drawdown. A divergence means the gate is
+firing unexpectedly — stop and inspect the Journal for `[RISK SIZING] Entry skipped: symbol tick
+metadata not ready`. Save both full HTML reports.
+
+## Step 3 — Fail-closed risk-safety verification (task action 6)
+
+Confirm the abstention paths behave at runtime (the static tests prove the code; this proves the
+runtime). Use the same tester setup:
+
+- **Missing/invalid risk metadata blocks entries** — with `RiskPerTradePct>0`, a symbol whose tick
+  metadata is not ready must produce `[RISK SIZING] Entry skipped: symbol tick metadata not ready`
+  and **no new entries** (the corrected gate).
+- **Minimum lot exceeds the risk budget** — on a small deposit (e.g. USD 200) with the default
+  profile, expect `[RISK SIZING] No new trades` / skipped entries: the robot **abstains, never
+  forces a trade**.
+- **Insufficient capital / invalid stop distance** — confirm the existing skip logs
+  (`[ENTRY SKIPPED] SL distance ...`) still fire; these paths are unchanged by the fix.
+
+## Step 4 — Two existing gold profiles (task action 7)
+
+Reuse the existing frozen research presets — **no parameter changes, no optimization**:
+
+| Candidate | Preset | Role |
+|---|---|---|
+| **Gold M5 default** (primary) | `settings\xauusd-default.set` | Primary candidate for prospective DEMO |
+| **Frozen Checkpoint + ER 0.15** (comparison) | `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` | Frozen comparison candidate |
+
+Run each on XAUUSD M5, real ticks, identical period/deposit/leverage, and record trade count, net,
+PF, drawdown, win rate. **Distinguish fixed-lot testing (the ER0.15 preset uses fixed 0.01 lot,
+`RiskPerTradePct=0`) from percentage-based risk testing (the default profile uses 1.25% risk
+sizing).** Do not tune the 0.15 threshold.
+
+## Step 5 — Prospective DEMO (the only path to "validated")
+
+Pre-register one forward-dated, **unseen** DEMO window (e.g. from the next broker-server date).
+Run the **primary candidate** — gold M5, `settings\xauusd-default.set` (or the conservative
+`settings\xauusd-conservative.set` for bounded exposure) on the **corrected** EA. Record entries,
+exits, P&L, drawdown and any `[RISK SIZING]` messages. This, plus Steps 1–4 passing, is the
+evidence that supports any generalization claim. **No live trading without explicit owner approval
+after this.**
+
+---
+
+## What is NOT claimed
+
+- Static tests (76/76 passing) prove source and arithmetic integrity **only**. They do **not** prove
+  compilation, runtime behavior, broker execution, or profit.
+- The +229.8% "Gold + USDJPY" figure is an arithmetic sum of independent monthly runs, **not** a
+  verified shared-capital portfolio (see `STRATEGY_RECOMMENDATION.md`).
+- No runtime risk path has been validated until Steps 1–3 pass on native MT5.

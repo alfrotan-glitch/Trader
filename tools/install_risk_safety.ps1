@@ -107,11 +107,20 @@ try {
         Get-Content -LiteralPath $compileLog -Raw
     } else { '' }
     if ($logText) { Copy-Item -LiteralPath $compileLog -Destination (Join-Path $runDir 'compile.log') -Force }
+    # Action 2: require ZERO compilation errors, ZERO warnings, a FRESH EX5, and a valid receipt.
+    $errorCount = 0
+    if ($logText -match '(?im)\b(\d+)\s+errors?\b') { $errorCount = [int]$Matches[1] }
+    $warningCount = 0
+    if ($logText -match '(?im)\b(\d+)\s+warnings?\b') { $warningCount = [int]$Matches[1] }
+    $ex5Fresh = (Test-Path -LiteralPath $binary -PathType Leaf) -and
+                ((Get-Item -LiteralPath $binary).LastWriteTime -ge $compileStart.AddSeconds(-3))
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $binary -PathType Leaf) -or
-        $logText -match '(?im)\b[1-9]\d* errors?\b' -or
-        (Test-Path -LiteralPath $binary -PathType Leaf) -and (Get-Item -LiteralPath $binary).LastWriteTime -lt $compileStart.AddSeconds(-3)) {
-        throw ('MetaEditor compilation failed or a NEW EX5 was not created. Inspect ' + (Join-Path $runDir 'compile.log'))
+        $errorCount -ne 0 -or $warningCount -ne 0 -or -not $ex5Fresh) {
+        throw ("MetaEditor compilation FAILED: exit=" + $process.ExitCode +
+               ", errors=" + $errorCount + ", warnings=" + $warningCount +
+               ", fresh_ex5=" + $ex5Fresh + ". Inspect " + (Join-Path $runDir 'compile.log'))
     }
+    Write-Host ('Compilation clean: 0 errors, 0 warnings, fresh EX5 confirmed.')
     $receipt = [ordered]@{
         verdict = 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED'
         source_sha256 = $variantHash
@@ -122,9 +131,23 @@ try {
         tester_profile = $profileTarget
         mt5_terminal = $terminal.Terminal
         broker_orders_submitted = $false
+        errors = 0
+        warnings = 0
+        ex5_fresh = $true
     }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText((Join-Path $runDir 'receipt.json'),($receipt | ConvertTo-Json -Depth 3),$utf8)
+    # Validate the receipt is well-formed and carries the required fields before declaring success.
+    $receiptPath = Join-Path $runDir 'receipt.json'
+    $receiptOk = $false
+    try {
+        $readBack = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+        $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','ex5_fresh','broker_orders_submitted')
+        $missing = @($required | Where-Object { -not (Get-Member -InputObject $readBack -Name $_ -ErrorAction SilentlyContinue) })
+        $receiptOk = ($readBack.verdict -eq 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED') -and ($missing.Count -eq 0)
+    } catch { $receiptOk = $false }
+    if (-not $receiptOk) { throw ('Compilation receipt is missing or invalid: ' + $receiptPath) }
+    Write-Host ('Valid compilation receipt written: ' + $receiptPath)
     Write-Host ''
     Write-Host 'SUCCESS: fail-closed variant compiled separately. Original EA unchanged.'
     Write-Host ('Select Expert: TraderResearch\nyao_scalper_failclosed')

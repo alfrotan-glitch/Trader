@@ -13,11 +13,14 @@ vendor source and attribution are preserved unchanged.
 
 ## The single canonical candidate
 
-**Nyao Scalper on gold (XAUUSD M5) with `settings/xauusd-default.set`, plus the fail-closed
-risk-sizing safety fix.**
+**Nyao Scalper on gold (XAUUSD M5) with `settings/xauusd-default.set` (or the conservative
+`settings/xauusd-conservative.set` for bounded exposure), plus the fail-closed risk-sizing safety
+fix.**
 
 This is the one strategy with a full 57-month verified record and the best risk-adjusted profile
-(see `STRATEGY_RECOMMENDATION.md`). The fail-closed fix is the one accepted safety correction.
+(see `STRATEGY_RECOMMENDATION.md`). The fail-closed fix is the one accepted safety correction. The
+conservative profile is the same edge with `MaxOpenOrders=1` and `MaxRiskPerTradePct=2.0`, bounding
+worst-case simultaneous exposure to 2% of equity (see `VALIDATION_STATUS.md`).
 
 ## The corrected EA (canonical form, pending native validation)
 
