@@ -78,6 +78,52 @@ presets and acceptance criteria, no tuning:
   two runs must match on entries, exits, lots, trade count, profit and drawdown.
 - **Risk behaviour:** tiny deposit (e.g. USD 100–200) with the default profile → expect
   abstention (`[RISK SIZING]` skip messages, no trades); healthy deposit → trades.
+
+## Robustness research workflow (RUN_ROBUSTNESS.bat)
+
+A second, complementary one-click entry point runs the **Quantitative Strategy
+Reliability & Robustness Program**. The owner runs one BAT file and uploads one ZIP
+(`TRADER_ROBUSTNESS_RESULTS.zip`):
+
+```
+RUN_ROBUSTNESS.bat
+```
+
+It executes seven checkpointed phases (resumable with `--resume`; no manual MT5
+configuration, no parameter changes, live trading stays disabled):
+
+1. **Registry** — freezes the research-trial registry (`registry/trial_registry.json`):
+   every evaluated trial with its data status (`inspected` vs genuinely `unseen`),
+   tick model, contract, deposit, leverage and verdict. Generated-tick studies are
+   never treated as real-tick validation.
+2. **Evidence audit** — audits the repository's own historical evidence (plans,
+   `results.csv`, equity CSVs) and records provenance and any missing artifacts.
+3. **Longitudinal** — native multi-year continuous-equity backtests with monthly
+   diagnostics, stitched into one continuous equity series (no monthly balance
+   resets). Any month that cannot genuinely run is reported **BLOCKED**, never
+   fabricated or silently substituted.
+4. **Forensics** — trade/position forensics (entry/exit quality, MAE/MFE, direction,
+   sessions, regimes, stop efficiency, duration, exposure, exceptional trades) on the
+   produced equity/deal data; trade-level detail requires the instrumented-EA
+   diagnostic CSV and is reported as a limitation when unavailable.
+5. **Robustness** — chronological out-of-sample split, walk-forward, block-bootstrap
+   Monte Carlo (preserving loss clustering), transaction-cost stress, execution-delay
+   tests, spread/commission sensitivity, gap and adverse-execution scenarios, and
+   risk-of-ruin under explicitly documented assumptions.
+6. **Capital protection** — static verification of the fail-closed risk-sizing matrix
+   and source fingerprints; native reproduction of the invalid-tick-metadata path is
+   reported **BLOCKED** until performed on Windows.
+7. **Gates & pack** — evaluates the frozen acceptance gates (out-of-sample PF ≥ 1.30,
+   max equity DD ≤ 10%, Sharpe ≥ 1.50, Recovery Factor ≥ 2.0, positive expectancy,
+   positive under cost stress, robustness across windows, no critical risk defects)
+   and writes the executive summary plus the credential-safe evidence ZIP.
+
+The acceptance gates are **proposed research thresholds, not guarantees**. The
+verified native baseline (Aug–Oct 2026: net $113.34, 202 trades, PF 1.08, max DD
+9.82%, Sharpe 1.10, Recovery Factor 0.36) currently **fails** the PF, Sharpe and
+Recovery gates; the runner reports this honestly as **FAIL** with a recommendation
+for further research rather than forcing a winner. Historical results never
+guarantee future profits, and no candidate is promoted on in-sample evidence.
 - **Comparison A (strategy):** `research\entry_quality\Trader_ENTRY_GATE_FIXED001.set`
   (ER0.00) vs `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` (ER0.15) — fixed-lot,
   differing in exactly `MinEfficiencyToTrade`. Frozen; do not tune.
