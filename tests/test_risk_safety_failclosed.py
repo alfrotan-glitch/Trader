@@ -103,10 +103,10 @@ class TestRiskSafetyFailClosed(unittest.TestCase):
         # Action 2: the installer must explicitly gate on all four conditions.
         install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
         # Zero errors and zero warnings are parsed from the compile log and enforced.
-        self.assertIn("$errorCount = 0", install)
-        self.assertIn("$warningCount = 0", install)
-        self.assertIn("if ($logText -match '(?im)\\b(\\d+)\\s+errors?\\b')", install)
-        self.assertIn("if ($logText -match '(?im)\\b(\\d+)\\s+warnings?\\b')", install)
+        self.assertIn("$errorCount = [int]$errorMatch.Groups[1].Value", install)
+        self.assertIn("$warningCount = [int]$warningMatch.Groups[1].Value", install)
+        self.assertIn("[regex]::Match($logText, '(?im)\\b(\\d+)\\s+errors?\\b')", install)
+        self.assertIn("[regex]::Match($logText, '(?im)\\b(\\d+)\\s+warnings?\\b')", install)
         self.assertIn("$errorCount -ne 0 -or $warningCount -ne 0", install)
         # Fresh EX5 (written during this run) is required.
         self.assertIn("$ex5Fresh", install)
@@ -116,6 +116,38 @@ class TestRiskSafetyFailClosed(unittest.TestCase):
         self.assertIn("SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED", install)
         self.assertIn("$receiptOk", install)
         self.assertIn("Valid compilation receipt written", install)
+
+    def test_installer_fails_closed_on_missing_empty_or_unparseable_log(self):
+        # Action 1: missing / empty / unparseable compile logs must fail closed, not pass.
+        install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
+        # Missing log -> throw.
+        self.assertIn("compilation log is MISSING", install)
+        # Empty log -> throw.
+        self.assertIn("compilation log is EMPTY", install)
+        # Unparseable log (no error count reported) -> throw.
+        self.assertIn("does not report an error count", install)
+        self.assertIn("does not report a warning count", install)
+        # The error/warning counts must be taken from an explicit match (not defaulted to 0).
+        self.assertIn("$errorMatch = [regex]::Match", install)
+        self.assertIn("$warningMatch = [regex]::Match", install)
+        self.assertIn("-not $errorMatch.Success", install)
+        self.assertIn("-not $warningMatch.Success", install)
+
+    def test_installer_receipt_matches_actual_artifacts(self):
+        # Action 1: the receipt is built from the ACTUAL artifact hashes and cross-checked
+        # against the files on disk, not from pre-captured values alone.
+        install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
+        self.assertIn("$actualSourceHash = (Get-FileHash -LiteralPath $target", install)
+        self.assertIn("$actualEx5Hash = (Get-FileHash -LiteralPath $binary", install)
+        self.assertIn("source_sha256 = $actualSourceHash", install)
+        self.assertIn("ex5_sha256 = $actualEx5Hash", install)
+        # Cross-check: receipt values must equal the actual hashes and parsed counts.
+        self.assertIn("[string]$readBack.source_sha256 -eq $actualSourceHash", install)
+        self.assertIn("[string]$readBack.ex5_sha256 -eq $actualEx5Hash", install)
+        self.assertIn("[int]$readBack.errors -eq $errorCount", install)
+        self.assertIn("[int]$readBack.warnings -eq $warningCount", install)
+        self.assertIn("[bool]$readBack.ex5_fresh -eq $ex5Fresh", install)
+        self.assertIn("does not match the actual artifacts", install)
 
     def test_variant_does_not_alter_any_other_trading_logic(self):
         # The only structural change is the gate: no new indicators, entries,

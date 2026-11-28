@@ -72,6 +72,28 @@ conservative profile keeps exposure near 1% with a single position. The robot st
 the broker minimum lot would exceed the cap — the conservative profile never forces a trade. This is
 a configuration, not a new strategy: the gold M5 edge, entries, exits and indicators are unchanged.
 
+### When trading is impossible within the configured risk budget (action 3)
+
+The robot **never increases risk to force a trade**. With a fixed $20 stop and the broker's
+0.01 minimum lot, the 0.01-lot loss at the stop is **$20**. Trading is possible only when that
+$20 loss is within the configured per-trade cap (`MaxRiskPerTradePct`). Otherwise `RiskSizedLot`
+returns 0, `ApplyRiskSizing` returns false, and the entry is **skipped** — no trade.
+
+| Account capital | Default cap 5.0% (min-lot loss $20) | Conservative cap 2.0% | Verdict |
+|---:|---|---|---|
+| < $400 | $20 > 5% cap -> **impossible** | $20 > 2% cap -> **impossible** | **No trades; abstain** |
+| $400 - $999 | trades min lot at cap | $20 > 2% cap -> **impossible** | Default trades; conservative abstains |
+| $1,000 - $1,999 | trades min lot (<=2.0%) | trades min lot (<=2.0%) | Both trade |
+| >= $2,000 (reports' account) | trades at ~1% | trades at ~1% | Both trade comfortably |
+
+**Bottom line:** below **$400** the minimum lot exceeds even the default 5% cap, so **trading is
+impossible** for both profiles and the robot correctly abstains. Between $400 and ~$1,000 the
+conservative 2% cap makes trading impossible while the default still trades — the conservative
+profile deliberately abstains there rather than risking more than 2%. **The risk budget is never
+raised to force a trade.** The owner's intended capital must therefore be at least ~$1,000 for the
+conservative profile (or ~$400 for the default) to trade at all; below those floors the correct,
+safe behavior is no trades.
+
 ## Two existing gold profiles (action 7 — objective comparison)
 
 Both on XAUUSD M5, real ticks, fixed 0.01 lot, `$3,000`, checkpoint ON — the repository's own

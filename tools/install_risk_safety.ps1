@@ -107,11 +107,25 @@ try {
         Get-Content -LiteralPath $compileLog -Raw
     } else { '' }
     if ($logText) { Copy-Item -LiteralPath $compileLog -Destination (Join-Path $runDir 'compile.log') -Force }
-    # Action 2: require ZERO compilation errors, ZERO warnings, a FRESH EX5, and a valid receipt.
-    $errorCount = 0
-    if ($logText -match '(?im)\b(\d+)\s+errors?\b') { $errorCount = [int]$Matches[1] }
-    $warningCount = 0
-    if ($logText -match '(?im)\b(\d+)\s+warnings?\b') { $warningCount = [int]$Matches[1] }
+    # Action 1: fail-closed compilation verification. A missing, empty, stale, or unparseable
+    # log must NOT pass. We require EXPLICIT evidence of the error and warning counts in the log,
+    # then cross-check the receipt against the actual artifacts on disk.
+    if (-not (Test-Path -LiteralPath $compileLog -PathType Leaf)) {
+        throw ('MetaEditor compilation log is MISSING (' + $compileLog + '). Cannot confirm 0 errors / 0 warnings; refusing to accept an unverified compile.')
+    }
+    if ([string]::IsNullOrWhiteSpace($logText)) {
+        throw ('MetaEditor compilation log is EMPTY (' + $compileLog + '). Cannot confirm 0 errors / 0 warnings; refusing to accept an unverified compile.')
+    }
+    $errorMatch = [regex]::Match($logText, '(?im)\b(\d+)\s+errors?\b')
+    $warningMatch = [regex]::Match($logText, '(?im)\b(\d+)\s+warnings?\b')
+    if (-not $errorMatch.Success) {
+        throw ('MetaEditor compilation log does not report an error count (' + $compileLog + '). Unparseable log; cannot confirm 0 errors; refusing to accept an unverified compile.')
+    }
+    if (-not $warningMatch.Success) {
+        throw ('MetaEditor compilation log does not report a warning count (' + $compileLog + '). Unparseable log; cannot confirm 0 warnings; refusing to accept an unverified compile.')
+    }
+    $errorCount = [int]$errorMatch.Groups[1].Value
+    $warningCount = [int]$warningMatch.Groups[1].Value
     $ex5Fresh = (Test-Path -LiteralPath $binary -PathType Leaf) -and
                 ((Get-Item -LiteralPath $binary).LastWriteTime -ge $compileStart.AddSeconds(-3))
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $binary -PathType Leaf) -or
@@ -121,32 +135,44 @@ try {
                ", fresh_ex5=" + $ex5Fresh + ". Inspect " + (Join-Path $runDir 'compile.log'))
     }
     Write-Host ('Compilation clean: 0 errors, 0 warnings, fresh EX5 confirmed.')
+    # Build the receipt from the ACTUAL artifact hashes on disk (not pre-captured values), so the
+    # receipt is evidence of the real compiled artifact, not a claim about it.
+    $actualSourceHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualEx5Hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
     $receipt = [ordered]@{
         verdict = 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED'
-        source_sha256 = $variantHash
-        ex5_sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+        source_sha256 = $actualSourceHash
+        ex5_sha256 = $actualEx5Hash
         preset_sha256 = $presetHash
         upstream_sha256 = $originalHash
         source_file = $target
         tester_profile = $profileTarget
         mt5_terminal = $terminal.Terminal
         broker_orders_submitted = $false
-        errors = 0
-        warnings = 0
-        ex5_fresh = $true
+        errors = $errorCount
+        warnings = $warningCount
+        ex5_fresh = $ex5Fresh
     }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText((Join-Path $runDir 'receipt.json'),($receipt | ConvertTo-Json -Depth 3),$utf8)
-    # Validate the receipt is well-formed and carries the required fields before declaring success.
+    # Cross-check the receipt: it must be well-formed, and its recorded values must MATCH the
+    # actual artifacts on disk and the parsed compile result. A mismatch means the receipt does
+    # not describe reality -> fail closed.
     $receiptPath = Join-Path $runDir 'receipt.json'
     $receiptOk = $false
     try {
         $readBack = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
         $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','ex5_fresh','broker_orders_submitted')
         $missing = @($required | Where-Object { -not (Get-Member -InputObject $readBack -Name $_ -ErrorAction SilentlyContinue) })
-        $receiptOk = ($readBack.verdict -eq 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED') -and ($missing.Count -eq 0)
+        $receiptOk = ($readBack.verdict -eq 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED') -and
+                     ($missing.Count -eq 0) -and
+                     ([string]$readBack.source_sha256 -eq $actualSourceHash) -and
+                     ([string]$readBack.ex5_sha256 -eq $actualEx5Hash) -and
+                     ([int]$readBack.errors -eq $errorCount) -and
+                     ([int]$readBack.warnings -eq $warningCount) -and
+                     ([bool]$readBack.ex5_fresh -eq $ex5Fresh)
     } catch { $receiptOk = $false }
-    if (-not $receiptOk) { throw ('Compilation receipt is missing or invalid: ' + $receiptPath) }
+    if (-not $receiptOk) { throw ('Compilation receipt does not match the actual artifacts or compile result: ' + $receiptPath) }
     Write-Host ('Valid compilation receipt written: ' + $receiptPath)
     Write-Host ''
     Write-Host 'SUCCESS: fail-closed variant compiled separately. Original EA unchanged.'

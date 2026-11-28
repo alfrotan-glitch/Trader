@@ -65,19 +65,40 @@ runtime). Use the same tester setup:
 - **Insufficient capital / invalid stop distance** — confirm the existing skip logs
   (`[ENTRY SKIPPED] SL distance ...`) still fire; these paths are unchanged by the fix.
 
-## Step 4 — Two existing gold profiles (task action 7)
+## Step 4 — Two separate, single-variable comparisons
 
-Reuse the existing frozen research presets — **no parameter changes, no optimization**:
+These are **two different comparisons with different variables**. Do not mix them: one isolates a
+**strategy** change (the efficiency threshold), the other isolates a **position-sizing / risk-limit**
+change. Both reuse existing frozen presets — **no parameter changes, no optimization**.
 
-| Candidate | Preset | Role |
+### Comparison A — Strategy variable: efficiency threshold ER0.00 vs ER0.15
+
+Both presets are **fixed-lot** (`BaseLotSize=0.01`, `RiskPerTradePct=0`) and differ in **exactly one
+input**: `MinEfficiencyToTrade`. This isolates the strategy variable.
+
+| Preset | `MinEfficiencyToTrade` | Role |
 |---|---|---|
-| **Gold M5 default** (primary) | `settings\xauusd-default.set` | Primary candidate for prospective DEMO |
-| **Frozen Checkpoint + ER 0.15** (comparison) | `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` | Frozen comparison candidate |
+| `research\entry_quality\Trader_ENTRY_GATE_FIXED001.set` | 0.00 | Control |
+| `research\fresh_entry\Trader_FRESH_ER015_FIXED001.set` | 0.15 | Frozen comparison |
 
 Run each on XAUUSD M5, real ticks, identical period/deposit/leverage, and record trade count, net,
-PF, drawdown, win rate. **Distinguish fixed-lot testing (the ER0.15 preset uses fixed 0.01 lot,
-`RiskPerTradePct=0`) from percentage-based risk testing (the default profile uses 1.25% risk
-sizing).** Do not tune the 0.15 threshold.
+PF, drawdown, win rate. **Do not tune the 0.15 threshold** — it is frozen. Any difference is the
+efficiency filter's effect, not a risk-sizing effect (both use fixed lots).
+
+### Comparison B — Position-sizing variable: default vs conservative risk profile
+
+Both profiles use the **same gold M5 strategy** (identical entries, exits, indicators) and differ in
+**exactly two risk-limit inputs**: `MaxOpenOrders` and `MaxRiskPerTradePct`. This isolates the
+position-sizing / exposure variable — it is **not** a strategy change.
+
+| Profile | `MaxOpenOrders` | `MaxRiskPerTradePct` | Worst-case exposure |
+|---|---:|---:|---:|
+| `settings\xauusd-default.set` | 2 | 5.0 | 10% (only on a $400 account) |
+| `settings\xauusd-conservative.set` | 1 | 2.0 | 2% |
+
+Run each on XAUUSD M5, real ticks, identical period/deposit/leverage, and compare trade count, net,
+PF, drawdown. The conservative profile trades **fewer/smaller** positions by design; a lower return
+with lower exposure is the expected, intended trade-off — not a strategy regression.
 
 ## Step 5 — Prospective DEMO (the only path to "validated")
 
@@ -92,7 +113,7 @@ after this.**
 
 ## What is NOT claimed
 
-- Static tests (76/76 passing) prove source and arithmetic integrity **only**. They do **not** prove
+- Static tests (78/78 passing) prove source and arithmetic integrity **only**. They do **not** prove
   compilation, runtime behavior, broker execution, or profit.
 - The +229.8% "Gold + USDJPY" figure is an arithmetic sum of independent monthly runs, **not** a
   verified shared-capital portfolio (see `STRATEGY_RECOMMENDATION.md`).
