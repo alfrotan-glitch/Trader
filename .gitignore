@@ -20,3 +20,7 @@ local_runs/
 # Python test / tool bytecode caches
 __pycache__/
 *.pyc
+
+# One-click validation / evidence ZIPs (generated upload artifacts)
+TRADER_VALIDATION_RESULTS.zip
+NYAO_STOP_RECOVERY_EVIDENCE_*.zip

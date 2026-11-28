@@ -1,23 +1,26 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-echo =====================================================
-echo   TRADER - SAFE MT5 DIAGNOSTIC (NO AUTO-LAUNCH)
-echo =====================================================
-echo Previous automatic tester startup hung or exited on this terminal.
-echo The test log reported: not synchronized with trade server,
-echo cannot select symbol in market watch.
-echo This command ONLY examines logs and Windows crash events.
-echo It does not run any broker process or send orders.
+echo ===============================================================
+echo    TRADER - ONE-CLICK VALIDATION (TESTER-ONLY, HISTORICAL)
+echo    Detect ^> verify ^> compile ^> Strategy Tester matrix ^> ZIP
+echo ===============================================================
+echo REAL TRADING IS NOT ENABLED. No charts are attached and no orders are sent.
+echo The whole validation writes one file: TRADER_VALIDATION_RESULTS.zip
 echo.
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\diagnose_mt5.ps1" %*
-set "RESULT=%ERRORLEVEL%"
+where py >nul 2>&1
+if errorlevel 1 (
+    echo STOP: Python launcher not found. Install Python 3 and try again.
+    exit /b 2
+)
+py -3 "%~dp0tools\run_tester.py" %*
+set "EXITCODE=%ERRORLEVEL%"
 echo.
-if not "%RESULT%"=="0" echo Diagnostic could not fully complete.
-echo Before further tests manually open a DEMO MT5 terminal,
-echo ensure the broker is connected and XAUUSD@ exists in Market Watch.
-echo Use Ctrl+R to conduct a short manual Strategy Tester run.
-echo Do NOT attach this EA to a trading chart.
+if "%EXITCODE%"=="0" (
+    echo PASS: Validation complete. Upload TRADER_VALIDATION_RESULTS.zip.
+) else (
+    echo ATTENTION: Validation did not fully complete - status %EXITCODE%.
+    echo A diagnostic ZIP is still created - upload it to review the evidence.
+)
 echo.
-pause
-exit /b %RESULT%
+exit /b %EXITCODE%

@@ -53,11 +53,19 @@ class TraderPackageTests(unittest.TestCase):
     def test_failed_auto_tester_launch_is_fail_closed(self):
         """Regression: a start request must never reopen an unsynchronized MT5."""
         launcher = (ROOT / "RUN_TESTER.bat").read_text(encoding="utf-8")
+        runner = (ROOT / "tools" / "run_tester.py").read_text(encoding="utf-8")
         ps = (ROOT / "tools" / "setup_windows.ps1").read_text(encoding="utf-8")
         diagnostic = (ROOT / "tools" / "diagnose_mt5.ps1").read_text(encoding="utf-8")
-        self.assertIn("diagnose_mt5.ps1", launcher)
+        # The one-click entry point runs the guarded runner, never the unsafe
+        # auto-launch path.
+        self.assertIn("run_tester.py", launcher)
         self.assertNotIn("-LaunchTester", launcher)
         self.assertNotIn("setup_windows.ps1", launcher)
+        # The runner verifies the environment BEFORE any /config tester launch:
+        # safe preflight (chart EAs disabled), DEMO verification, then tester.
+        self.assertIn("launch_safe_preflight", runner)
+        self.assertIn("verify_demo_after_autostart", runner)
+        self.assertIn("ShutdownTerminal=1", runner)
         self.assertIn("if ($LaunchTester)", ps)
         self.assertIn("UNSAFE_AUTO_LAUNCH_DISABLED", ps)
         self.assertNotIn("Start-Process -FilePath $terminal.Terminal", ps)
