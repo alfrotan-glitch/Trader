@@ -16,3 +16,7 @@ reports/*/raw/
 local_runs/
 *.ex5
 *.log
+
+# Python test / tool bytecode caches
+__pycache__/
+*.pyc

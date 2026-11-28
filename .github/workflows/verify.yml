@@ -64,6 +64,21 @@ jobs:
           & .\tools\install_entry_quality_trial.ps1 -VerifyOnly
           if ($LASTEXITCODE -ne 0) { throw 'Entry trial source hash verification failed.' }
           Write-Host 'Pinned trial, vendor original and research preset verified offline.'
+      - name: Verify risk-safety fail-closed installer and corrected source (no MT5 needed)
+        shell: powershell
+        run: |
+          $script = 'tools/install_risk_safety.ps1'
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host 'Risk-safety installer script syntax valid.'
+          & .\\tools\\install_risk_safety.ps1 -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw 'Risk-safety corrected source hash verification failed.' }
+          Write-Host 'Pinned fail-closed variant, vendor original and default profile verified offline.'
       - name: Verify Nyao diagnostic installer and tester-only source (no MT5 installed)
         shell: powershell
         run: |
