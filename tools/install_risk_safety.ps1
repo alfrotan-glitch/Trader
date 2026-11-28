@@ -126,19 +126,25 @@ try {
     }
     $errorCount = [int]$errorMatch.Groups[1].Value
     $warningCount = [int]$warningMatch.Groups[1].Value
+    # The log must belong to THIS compilation: MetaEditor rewrites it on every compile,
+    # so a log written before the compile started is stale evidence from an earlier run.
+    $logFresh = (Test-Path -LiteralPath $compileLog -PathType Leaf) -and
+                ((Get-Item -LiteralPath $compileLog).LastWriteTime -ge $compileStart.AddSeconds(-3))
     $ex5Fresh = (Test-Path -LiteralPath $binary -PathType Leaf) -and
                 ((Get-Item -LiteralPath $binary).LastWriteTime -ge $compileStart.AddSeconds(-3))
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $binary -PathType Leaf) -or
-        $errorCount -ne 0 -or $warningCount -ne 0 -or -not $ex5Fresh) {
+        $errorCount -ne 0 -or $warningCount -ne 0 -or -not $logFresh -or -not $ex5Fresh) {
         throw ("MetaEditor compilation FAILED: exit=" + $process.ExitCode +
                ", errors=" + $errorCount + ", warnings=" + $warningCount +
-               ", fresh_ex5=" + $ex5Fresh + ". Inspect " + (Join-Path $runDir 'compile.log'))
+               ", fresh_log=" + $logFresh + ", fresh_ex5=" + $ex5Fresh +
+               ". Inspect " + (Join-Path $runDir 'compile.log'))
     }
-    Write-Host ('Compilation clean: 0 errors, 0 warnings, fresh EX5 confirmed.')
+    Write-Host ('Compilation clean: 0 errors, 0 warnings, fresh compile log and fresh EX5 confirmed.')
     # Build the receipt from the ACTUAL artifact hashes on disk (not pre-captured values), so the
     # receipt is evidence of the real compiled artifact, not a claim about it.
     $actualSourceHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
     $actualEx5Hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualLogHash = (Get-FileHash -LiteralPath $compileLog -Algorithm SHA256).Hash.ToLowerInvariant()
     $receipt = [ordered]@{
         verdict = 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED'
         source_sha256 = $actualSourceHash
@@ -151,6 +157,8 @@ try {
         broker_orders_submitted = $false
         errors = $errorCount
         warnings = $warningCount
+        log_fresh = $logFresh
+        log_sha256 = $actualLogHash
         ex5_fresh = $ex5Fresh
     }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -162,7 +170,7 @@ try {
     $receiptOk = $false
     try {
         $readBack = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-        $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','ex5_fresh','broker_orders_submitted')
+        $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','log_fresh','log_sha256','ex5_fresh','broker_orders_submitted')
         $missing = @($required | Where-Object { -not (Get-Member -InputObject $readBack -Name $_ -ErrorAction SilentlyContinue) })
         $receiptOk = ($readBack.verdict -eq 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED') -and
                      ($missing.Count -eq 0) -and
@@ -170,6 +178,8 @@ try {
                      ([string]$readBack.ex5_sha256 -eq $actualEx5Hash) -and
                      ([int]$readBack.errors -eq $errorCount) -and
                      ([int]$readBack.warnings -eq $warningCount) -and
+                     ([bool]$readBack.log_fresh -eq $logFresh) -and
+                     ([string]$readBack.log_sha256 -eq $actualLogHash) -and
                      ([bool]$readBack.ex5_fresh -eq $ex5Fresh)
     } catch { $receiptOk = $false }
     if (-not $receiptOk) { throw ('Compilation receipt does not match the actual artifacts or compile result: ' + $receiptPath) }

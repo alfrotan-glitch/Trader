@@ -20,13 +20,15 @@ INSTALL_RISK_SAFETY.bat
 
 This runs `tools\install_risk_safety.ps1`, which hash-verifies the vendor source, the corrected
 variant and the profile, then compiles `nyao_scalper_failclosed.mq5` with MetaEditor. **The installer
-now requires and reports all four conditions before success:**
+now requires and reports all five conditions before success:**
 
 - **0 compilation errors**
 - **0 compilation warnings**
+- **a fresh compile log** (rewritten by MetaEditor during this run — a stale log from an earlier
+  compile fails closed)
 - **a fresh EX5** (`nyao_scalper_failclosed.ex5` written during this run)
 - **a valid compilation receipt** (`local_runs\risk_safety\<timestamp>\receipt.json`, read back and
-  field-validated)
+  field-validated, including the log's hash and freshness)
 
 If any condition fails, it stops and writes the compile log to `local_runs\risk_safety\<timestamp>\`.
 The original `nyao_scalper.ex5` is never touched.

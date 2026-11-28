@@ -14,8 +14,8 @@ arithmetic is right. It does **NOT** prove runtime behavior.
 
 - **Static (done here):** source hashes, the variant differs from upstream by exactly one gate, the
   full risk-sizing abstention matrix exists in code, the installer is fail-closed and requires
-  0 errors / 0 warnings / a fresh EX5 / a valid receipt, and the position-sizing arithmetic matches
-  the documented account-size table.
+  0 errors / 0 warnings / a fresh compile log / a fresh EX5 / a valid receipt, and the
+  position-sizing arithmetic matches the documented account-size table.
 - **Runtime (NOT done here — requires native MT5):** that the EA actually compiles, that the gate
   fires on missing metadata, that healthy-symbol behavior matches the original, that stop fills and
   slippage behave as modeled, and that any forward DEMO is profitable. **No runtime risk path has
@@ -27,8 +27,8 @@ These two categories must not be conflated. A green test suite is necessary but 
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
-| 1 | Successful native compilation | **BLOCKED — manual step** | Requires Windows + MetaEditor. Exact command: `INSTALL_RISK_SAFETY.bat` (runs `tools/install_risk_safety.ps1`, compiles `nyao_scalper_failclosed.mq5` via `metaeditor64.exe /compile:... /log`). The installer now explicitly requires **0 errors, 0 warnings, a fresh EX5, and a valid compilation receipt** before declaring success. Hash-pinned source + installer verified statically. |
-| 2 | Passing automated tests | **DONE** | `python3 -m unittest discover -s tests` → **76/76 OK** (57 original + 19 new: gate isolation, full risk-sizing abstention matrix, installer zero-error/zero-warning/fresh-EX5/receipt, conservative profile). |
+| 1 | Successful native compilation | **BLOCKED — manual step** | Requires Windows + MetaEditor. Exact command: `INSTALL_RISK_SAFETY.bat` (runs `tools/install_risk_safety.ps1`, compiles `nyao_scalper_failclosed.mq5` via `metaeditor64.exe /compile:... /log`). The installer now explicitly requires **0 errors, 0 warnings, a fresh compile log, a fresh EX5, and a valid compilation receipt** before declaring success. Hash-pinned source + installer verified statically. |
+| 2 | Passing automated tests | **DONE** | `python3 -m unittest discover -s tests` → **79/79 OK** (57 original + 22 new: gate isolation, full risk-sizing abstention matrix, installer zero-error/zero-warning/fresh-log/fresh-EX5/receipt, conservative profile). |
 | 3 | Verified original-vs-corrected behavioral parity | **BLOCKED — manual step** | Requires native MT5. Procedure in `research/risk_safety/README.md`: run original `nyao_scalper` vs `nyao_scalper_failclosed` on XAUUSD M5, identical broker/period/deposit/leverage/ticks/inputs (`Trader_RISK_SAFETY_DEFAULT.set`). On a healthy symbol the gate must not fire and results must match. Statically, the variant differs from upstream by exactly one gate (test-enforced). |
 | 4 | Verified fail-closed risk behavior | **DONE (static) / BLOCKED (native)** | `tests/test_risk_safety_failclosed.py::TestRiskSizingAbstentionMatrix` verifies **all** abstention paths: metadata-missing (the fix), min-lot > cap, insufficient capital, invalid stop distance, SL-unavailable — for both market and limit entry paths, all preceding `OrderSend`. **Runtime** confirmation of the metadata-missing fire is a manual DEMO step (not done here). |
 | 5 | Broker-compatible position sizing | **DONE (verified arithmetic)** | See "Position sizing" below. Below ~$400 equity the 0.01 min lot risks >5% cap → `RiskSizedLot` returns 0 → `ApplyRiskSizing` returns false → **abstain**. Matches the documented account-size table exactly. |

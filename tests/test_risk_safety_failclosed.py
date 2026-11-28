@@ -147,7 +147,24 @@ class TestRiskSafetyFailClosed(unittest.TestCase):
         self.assertIn("[int]$readBack.errors -eq $errorCount", install)
         self.assertIn("[int]$readBack.warnings -eq $warningCount", install)
         self.assertIn("[bool]$readBack.ex5_fresh -eq $ex5Fresh", install)
+        # The compile log's actual hash and freshness are receipt fields too, cross-checked.
+        self.assertIn("$actualLogHash = (Get-FileHash -LiteralPath $compileLog", install)
+        self.assertIn("log_fresh = $logFresh", install)
+        self.assertIn("log_sha256 = $actualLogHash", install)
+        self.assertIn("[bool]$readBack.log_fresh -eq $logFresh", install)
+        self.assertIn("[string]$readBack.log_sha256 -eq $actualLogHash", install)
         self.assertIn("does not match the actual artifacts", install)
+
+    def test_installer_requires_fresh_log_from_current_compilation(self):
+        # Action 1: the compile log must be written during THIS MetaEditor compilation.
+        # A stale log left from an earlier run is stale evidence and must fail closed.
+        install = (ROOT / "tools" / "install_risk_safety.ps1").read_text(encoding="utf-8")
+        self.assertIn("$logFresh", install)
+        self.assertIn("fresh_log=", install)
+        self.assertIn("-not $logFresh", install)
+        self.assertIn("fresh_log=" + '" + $logFresh', install)
+        # Log freshness is checked with the same compile-window tolerance as the EX5.
+        self.assertIn("LastWriteTime -ge $compileStart.AddSeconds(-3)", install)
 
     def test_variant_does_not_alter_any_other_trading_logic(self):
         # The only structural change is the gate: no new indicators, entries,
