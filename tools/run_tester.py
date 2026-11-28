@@ -84,6 +84,11 @@ CONSERVATIVE_ABSTAIN_DEPOSIT = 500.0                 # $400-$1000: 2% cap must a
 REPORT_NAME_RE = re.compile(r'TRADER_VAL_[A-Za-z0-9_]+')
 SYMBOL_NAME_RE = re.compile(r'(?i)^XAUUSD@?$')
 
+# Historical-data sync: official copy_rates_range, UTC-aware, bounded retries.
+MIN_HISTORY_BARS = 100
+HISTORY_TOLERANCE_S = 300          # 5-minute slack when comparing bar coverage
+HISTORY_MAX_ATTEMPTS = 3
+
 PRESETS = {
     'default': ROOT / 'settings' / 'xauusd-default.set',
     'conservative': ROOT / 'settings' / 'xauusd-conservative.set',
@@ -116,6 +121,11 @@ def default_window(now=None):
 
 def parse_date(text):
     return dt.datetime.strptime(text, '%Y.%m.%d')
+
+
+def as_utc(d):
+    """Naive datetime -> UTC-aware. The MetaTrader5 API requires UTC datetimes."""
+    return d if d.tzinfo is not None else d.replace(tzinfo=dt.timezone.utc)
 
 
 def make_tester_ini(login, server, report_name, expert, preset, symbol,
@@ -235,11 +245,46 @@ def resolve_xau_symbol(terminal, from_dt, to_dt):
                 'environment/symbol_specs.json' % len(groups))
         names = sorted(groups[next(iter(groups))])
         symbol = 'XAUUSD' if 'XAUUSD' in names else names[0]
-        bars = mt5.copy_rates(symbol, mt5.TIMEFRAME_M5, from_dt, to_dt)
-        history = 0 if bars is None else len(bars)
-        if history < 100:
+        # Historical data via the OFFICIAL copy_rates_range API with UTC-aware
+        # datetimes. Bounded retries, explicit None/empty/short handling and
+        # last_error() diagnostics; the returned data must be well-formed and
+        # must actually cover the requested window.
+        from_utc, to_utc = as_utc(from_dt), as_utc(to_dt)
+        from_ts, to_ts = from_utc.timestamp(), to_utc.timestamp()
+        attempts = []
+        bars = None
+        for attempt in range(1, HISTORY_MAX_ATTEMPTS + 1):
+            # The official API returns an array of (time, open, high, low,
+            # close, tick_volume, spread, real_volume) tuples, or None on
+            # error. Index-based access only: tuples/numpy rows have no .time.
+            bars = mt5.copy_rates_range(symbol, mt5.TIMEFRAME_M5, from_utc, to_utc)
+            err = mt5.last_error()
+            attempts.append({'attempt': attempt,
+                             'bars': 0 if bars is None else len(bars),
+                             'last_error': [err[0], str(err[1])] if err else None})
+            if bars is not None and len(bars) > 0:
+                break
+            if attempt < HISTORY_MAX_ATTEMPTS:
+                time.sleep(2)
+        if bars is None or len(bars) == 0:
+            err = mt5.last_error()
+            raise GuardFailure('XAUUSD M5 history unavailable after %d attempts; '
+                               'last_error=%s; attempts=%s'
+                               % (HISTORY_MAX_ATTEMPTS,
+                                  [err[0], str(err[1])] if err else None, attempts))
+        history = len(bars)
+        if history < MIN_HISTORY_BARS:
             raise GuardFailure(f'XAUUSD history insufficient for the requested window: '
-                               f'{history} M5 bars')
+                               f'{history} M5 bars (need {MIN_HISTORY_BARS}); attempts={attempts}')
+        first_t, last_t = int(bars[0][0]), int(bars[-1][0])
+        covered = (first_t <= from_ts + HISTORY_TOLERANCE_S and
+                   last_t >= to_ts - HISTORY_TOLERANCE_S)
+        if not covered:
+            raise GuardFailure(
+                'XAUUSD history does not cover the requested window: '
+                f'first bar {dt.datetime.fromtimestamp(first_t, dt.timezone.utc):%Y.%m.%d %H:%M} UTC, '
+                f'last bar {dt.datetime.fromtimestamp(last_t, dt.timezone.utc):%Y.%m.%d %H:%M} UTC, '
+                f'window {from_utc:%Y.%m.%d %H:%M} - {to_utc:%Y.%m.%d %H:%M} UTC; attempts={attempts}')
         acct = mt5.account_info()
         env = {
             'server': str(getattr(acct, 'server', '') or ''),
@@ -249,6 +294,10 @@ def resolve_xau_symbol(terminal, from_dt, to_dt):
             'balance': float(getattr(acct, 'balance', 0.0) or 0.0),
             'equity': float(getattr(acct, 'equity', 0.0) or 0.0),
             'history_bars_m5': history,
+            'history_first_bar_utc': f'{dt.datetime.fromtimestamp(first_t, dt.timezone.utc):%Y.%m.%d %H:%M}',
+            'history_last_bar_utc': f'{dt.datetime.fromtimestamp(last_t, dt.timezone.utc):%Y.%m.%d %H:%M}',
+            'history_window_utc': [f'{from_utc:%Y.%m.%d %H:%M}', f'{to_utc:%Y.%m.%d %H:%M}'],
+            'history_attempts': attempts,
         }
         return symbol, candidates, history, env
     finally:

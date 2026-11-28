@@ -82,7 +82,10 @@ class TestRunTesterOneClick(unittest.TestCase):
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("mt5.symbols_get()", text)
         self.assertIn("mt5.symbol_info(name)", text)
-        self.assertIn("mt5.copy_rates(", text)
+        # The official historical-data API: copy_rates_range with UTC datetimes
+        # (the old mt5.copy_rates() does not exist and failed natively).
+        self.assertIn("mt5.copy_rates_range(", text)
+        self.assertIn("as_utc(", text)
         # Distinct broker contract specs are never treated as equivalent.
         self.assertIn("AMBIGUOUS XAUUSD SPECS", text)
         self.assertIn("refusing to treat different specs as equivalent", text)
