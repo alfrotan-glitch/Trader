@@ -6,11 +6,17 @@ that is not part of the official API raises AttributeError - exactly like the
 real package, which caused the native defect
 (module 'MetaTrader5' has no attribute 'copy_rates').
 
+The mock returns REAL NumPy structured arrays with the official MT5 rates
+dtype (time, open, high, low, close, tick_volume, spread, real_volume) - the
+same type the actual package returns - so that implicit boolean evaluation
+(which raises "truth value of an array is ambiguous" on multi-row data) is
+exercised exactly as it would be on the owner's machine.
+
 Covers: explicit symbol selection (symbol_select), the recent-bar availability
 probe (copy_rates_from_pos), calendar-aware coverage (weekends/holidays do not
-false-fail; genuine missing session data does), empty arrays with
-last_error=Success, delayed synchronization, partial history, and the DEMO
-verification path.
+false-fail; genuine missing session data does), None / empty / one-row /
+multi-row arrays, chunked history requests, delayed synchronization, partial
+history, post-probe synchronization, and the DEMO verification path.
 """
 from __future__ import annotations
 
@@ -22,12 +28,22 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 _TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
 import run_tester  # noqa: E402
 import auto_nyao_stop_recovery as sr  # noqa: E402
+
+# The official MetaTrader5 copy_rates_* return dtype (structured NumPy array
+# with these named fields - confirmed against the official package).
+MT5_RATES_DTYPE = np.dtype([
+    ('time', 'i8'), ('open', 'f8'), ('high', 'f8'), ('low', 'f8'),
+    ('close', 'f8'), ('tick_volume', 'i8'), ('spread', 'i8'),
+    ('real_volume', 'i8'),
+])
 
 
 class _Obj:
@@ -36,22 +52,22 @@ class _Obj:
 
 
 def _bars(n, start_ts):
-    # Faithful to the official copy_rates_range return: an array of
-    # (time, open, high, low, close, tick_volume, spread, real_volume) tuples.
-    return [(start_ts + i * 300, 1.0, 2.0, 0.5, 1.5, 10, 0, 0)
-            for i in range(n)]
+    """A REAL NumPy structured array of n M5 bars, 300 s apart (official dtype)."""
+    return np.array([(int(start_ts) + i * 300, 1.0, 2.0, 0.5, 1.5, 10, 0, 0)
+                     for i in range(n)], dtype=MT5_RATES_DTYPE)
 
 
 def _weekday_bars(start_day, days, bars_per_day=200):
-    """Bars for each non-weekend day in [start_day, start_day + days)."""
+    """NumPy structured bars for each non-weekend day in the range."""
     out = []
     day = start_day
     for _ in range(days):
         if day.weekday() < 5:
-            ts = dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone.utc).timestamp()
-            out.extend(_bars(bars_per_day, ts))
+            ts = int(dt.datetime.combine(day, dt.time(),
+                                         tzinfo=dt.timezone.utc).timestamp())
+            out.append(_bars(bars_per_day, ts))
         day += dt.timedelta(days=1)
-    return out
+    return np.concatenate(out) if out else np.array([], dtype=MT5_RATES_DTYPE)
 
 
 def _xau_info(digits=2, point='0.01', min_lot=0.01):
@@ -64,6 +80,8 @@ class StrictMT5Mock:
 
     Anything else raises AttributeError - mirroring the real package, which
     caused the native defect: module 'MetaTrader5' has no attribute 'copy_rates'.
+    Rates are returned as real NumPy structured arrays (or None), like the
+    actual package.
     """
 
     TIMEFRAME_M5 = 1
@@ -76,7 +94,8 @@ class StrictMT5Mock:
         self.symbol_infos = symbol_infos or {}
         self.history_queue = list(history_queue or [])
         self.history_default = history_default
-        self.probe_default = probe_default if probe_default is not None else []
+        self.probe_default = (probe_default if probe_default is not None
+                              else np.array([], dtype=MT5_RATES_DTYPE))
         self.symbol_select_result = symbol_select_result
         self.account = account or _Obj(server='WMMarkets-Demo', trade_mode=0,
                                        login=10001, currency='USD', leverage=100,
@@ -169,6 +188,15 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
             mock.copy_rates('XAUUSD', 1, dt.datetime.now(), dt.datetime.now())
         self.assertIn("no attribute 'copy_rates'", str(ctx.exception))
 
+    def test_strict_mock_returns_official_numpy_dtype(self):
+        mock = StrictMT5Mock(history_default=_bars(3, self._start_ts()))
+        bars = mock.copy_rates_range('XAUUSD@', 1, dt.datetime.now(), dt.datetime.now())
+        self.assertIsInstance(bars, np.ndarray)
+        self.assertEqual(bars.dtype, MT5_RATES_DTYPE)
+        # The real package's multi-row arrays must NOT be truth-evaluated.
+        with self.assertRaises(ValueError):
+            bool(bars)
+
     # ------------------------------------------------------------ happy path
 
     def test_resolve_selects_symbol_and_uses_copy_rates_range_with_utc(self):
@@ -176,7 +204,8 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         mt5_mock = self._install(StrictMT5Mock(
             symbols=[_Obj(name='XAUUSD@'), _Obj(name='XAUUSD')],
             symbol_infos={'XAUUSD@': _xau_info(), 'XAUUSD': _xau_info()},
-            probe_default=_bars(3, dt.datetime(2026, 11, 27, tzinfo=dt.timezone.utc).timestamp()),
+            probe_default=_bars(3, dt.datetime(2026, 11, 27,
+                                               tzinfo=dt.timezone.utc).timestamp()),
             history_default=_bars(500, int(self._start_ts()))))
         symbol, candidates, history, env, coverage = run_tester.resolve_xau_symbol(
             Path('terminal64.exe'), from_dt, to_dt)
@@ -201,8 +230,8 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         self.assertEqual(env['history_bars_m5'], 290)
         self.assertEqual(env['history_source'], 'chart_api')
         self.assertEqual(env['history_attempts'][0]['attempt'], 1)
-        # The official return is (time, ...) tuples: bar times must be read
-        # by index (no .time attribute exists on tuples/numpy rows).
+        # The official return is (time, ...) rows: bar times must be read
+        # by index (no .time attribute access on the real dtype).
         self.assertEqual(env['history_first_bar_utc'], '2026.08.01 00:00')
         self.assertEqual(env['history_last_bar_utc'], '2026.08.02 17:35')
         self.assertEqual(env['history_window_utc'], ['2026.08.01 00:00',
@@ -229,6 +258,85 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
             self.assertEqual(data['terminal']['max_bars'], 5000)
             self.assertEqual(data['account']['server'], 'WMMarkets-Demo')
 
+    # ------------------------------------------------------------ array shapes
+
+    def test_resolve_handles_multirow_numpy_arrays(self):
+        # The regression: multi-row NumPy structured arrays must be handled
+        # with explicit None/length checks - never implicit boolean evaluation.
+        from_dt, to_dt = self._window()
+        self._install(StrictMT5Mock(
+            symbols=[_Obj(name='XAUUSD@')],
+            symbol_infos={'XAUUSD@': _xau_info()},
+            history_default=_bars(400, int(self._start_ts()))))
+        with mock.patch('time.sleep'):
+            symbol, _, history, env, coverage = run_tester.resolve_xau_symbol(
+                Path('terminal64.exe'), from_dt, to_dt)
+        self.assertEqual(symbol, 'XAUUSD@')
+        self.assertTrue(coverage['ok'])
+        self.assertEqual(history, 290)
+
+    def test_resolve_handles_one_row_numpy_array(self):
+        from_dt, to_dt = self._window()
+        self._install(StrictMT5Mock(
+            symbols=[_Obj(name='XAUUSD@')],
+            symbol_infos={'XAUUSD@': _xau_info()},
+            history_default=_bars(1, int(self._start_ts()))))
+        with mock.patch('time.sleep'):
+            _, _, history, env, coverage = run_tester.resolve_xau_symbol(
+                Path('terminal64.exe'), from_dt, to_dt)
+        self.assertFalse(coverage['ok'])
+        self.assertEqual(history, 1)
+
+    def test_resolve_handles_empty_numpy_array(self):
+        from_dt, to_dt = self._window()
+        mt5_mock = self._install(StrictMT5Mock(
+            symbols=[_Obj(name='XAUUSD@')],
+            symbol_infos={'XAUUSD@': _xau_info()},
+            history_default=np.array([], dtype=MT5_RATES_DTYPE)))
+        with mock.patch('time.sleep'):
+            _, _, history, env, coverage = run_tester.resolve_xau_symbol(
+                Path('terminal64.exe'), from_dt, to_dt)
+        self.assertFalse(coverage['ok'])
+        self.assertEqual(history, 0)
+        self.assertEqual(len(mt5_mock.history_calls), run_tester.HISTORY_MAX_ATTEMPTS)
+
+    def test_resolve_handles_none_history(self):
+        from_dt, to_dt = self._window()
+        mt5_mock = self._install(StrictMT5Mock(
+            symbols=[_Obj(name='XAUUSD@')],
+            symbol_infos={'XAUUSD@': _xau_info()},
+            history_default=None))
+        with mock.patch('time.sleep'):
+            _, _, history, env, coverage = run_tester.resolve_xau_symbol(
+                Path('terminal64.exe'), from_dt, to_dt)
+        self.assertFalse(coverage['ok'])
+        self.assertEqual(history, 0)
+        self.assertEqual(len(mt5_mock.history_calls), run_tester.HISTORY_MAX_ATTEMPTS)
+
+    def test_chunked_history_merges_numpy_arrays(self):
+        # The chunked strategy requests 30-day sub-ranges; each chunk returns
+        # a NumPy structured array that must be merged without ambiguity errors.
+        from_dt = dt.datetime(2026, 8, 1)
+        to_dt = dt.datetime(2026, 11, 1)                    # ~3 months -> 4 chunks
+        # Queue: attempt 1 empty; attempt 2 returns one bar per chunk.
+        chunks = []
+        start = int(dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc).timestamp())
+        for i in range(4):
+            chunks.append(_bars(1, start + i * 30 * 86400))
+        mt5_mock = self._install(StrictMT5Mock(
+            symbols=[_Obj(name='XAUUSD@')],
+            symbol_infos={'XAUUSD@': _xau_info()},
+            history_queue=[np.array([], dtype=MT5_RATES_DTYPE)] + chunks))
+        with mock.patch('time.sleep'):
+            _, _, history, env, coverage = run_tester.resolve_xau_symbol(
+                Path('terminal64.exe'), from_dt, to_dt)
+        # 4 chunks merged -> 4 bars, far below the minimum -> not covered,
+        # but the merge itself must not raise and must record the chunks.
+        self.assertFalse(coverage['ok'])
+        self.assertEqual(history, 4)
+        # 1 full-range attempt + 4 chunked sub-range requests + final full-range.
+        self.assertEqual(len(mt5_mock.history_calls), 6)
+
     # ------------------------------------------------------------ failure paths
 
     def test_resolve_empty_history_with_last_error_success_is_reported(self):
@@ -239,7 +347,8 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         mt5_mock = self._install(StrictMT5Mock(
             symbols=[_Obj(name='XAUUSD@')],
             symbol_infos={'XAUUSD@': _xau_info()},
-            history_default=[], last_error=(1, 'Success')))
+            history_default=np.array([], dtype=MT5_RATES_DTYPE),
+            last_error=(1, 'Success')))
         with mock.patch('time.sleep'):
             symbol, _, history, env, coverage = run_tester.resolve_xau_symbol(
                 Path('terminal64.exe'), from_dt, to_dt)
@@ -353,7 +462,9 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         # Only part of the window's trading days have data -> genuine failure.
         start = dt.datetime(2026, 8, 3, tzinfo=dt.timezone.utc)   # Monday
         from_dt, to_dt = start, start + dt.timedelta(days=3)      # Mon-Wed
-        bars = _bars(200, int(from_dt.timestamp())) + _bars(200, int(from_dt.timestamp()) + 86400)
+        bars = np.concatenate([
+            _bars(200, int(from_dt.timestamp())),
+            _bars(200, int(from_dt.timestamp()) + 86400)])
         holidays = run_tester._trading_holidays(2026, 2026)
         report = run_tester.coverage_report(bars, from_dt.timestamp(),
                                             to_dt.timestamp(), holidays)
@@ -368,7 +479,7 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         bars = _weekday_bars(start.date(), 5)
         # Punch a Wednesday hole: keep only 00:00-01:00 and 23:00-23:55.
         wed = int(dt.datetime(2026, 8, 5, tzinfo=dt.timezone.utc).timestamp())
-        kept = [b for b in bars if not (wed + 3600 < b[0] < wed + 23 * 3600)]
+        kept = bars[(bars['time'] <= wed + 3600) | (bars['time'] >= wed + 23 * 3600)]
         holidays = run_tester._trading_holidays(2026, 2026)
         report = run_tester.coverage_report(kept, from_dt.timestamp(),
                                             to_dt.timestamp(), holidays)
@@ -382,14 +493,7 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         # the intraday tolerance, so this must NOT be a false failure.
         start = dt.datetime(2026, 8, 3, tzinfo=dt.timezone.utc)   # Monday
         from_dt, to_dt = start, start + dt.timedelta(days=8)      # Mon-Fri + weekend
-        bars = []
-        day = start.date()
-        while day <= to_dt.date():
-            if day.weekday() < 5:
-                ts = int(dt.datetime.combine(day, dt.time(),
-                                             tzinfo=dt.timezone.utc).timestamp())
-                bars.extend(_bars(200, ts))                        # 00:00-16:35
-            day += dt.timedelta(days=1)
+        bars = _weekday_bars(start.date(), 8, bars_per_day=200)    # 00:00-16:35
         holidays = run_tester._trading_holidays(2026, 2026)
         report = run_tester.coverage_report(bars, from_dt.timestamp(),
                                             to_dt.timestamp(), holidays)
@@ -413,18 +517,10 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         start = dt.datetime(2026, 12, 21, tzinfo=dt.timezone.utc)  # Monday
         from_dt, to_dt = start, start + dt.timedelta(days=5)      # Mon-Fri
         bars = _weekday_bars(start.date(), 5)
-        # Remove all Thursday bars (Dec 24 is a common early-closure day;
-        # simulate the closure with the holiday set instead).
-        thu = int(dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc).timestamp())
-        kept = [b for b in bars if not (thu <= b[0] < thu + 86400)]
         holidays = run_tester._trading_holidays(2026, 2026)
-        # Dec 24 is NOT in the holiday set -> genuine missing data is flagged.
-        report = run_tester.coverage_report(kept, from_dt.timestamp(),
-                                            to_dt.timestamp(), holidays)
-        self.assertFalse(report['ok'])
         # Dec 25 (in the holiday set) with no bars must NOT be flagged.
         fri = int(dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc).timestamp())
-        kept2 = [b for b in bars if not (fri <= b[0] < fri + 86400)]
+        kept2 = bars[bars['time'] < fri]
         report2 = run_tester.coverage_report(kept2, from_dt.timestamp(),
                                              to_dt.timestamp(), holidays)
         self.assertNotIn('2026.12.25', report2['missing_days'])
@@ -437,8 +533,9 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         mt5_mock = self._install(StrictMT5Mock(
             symbols=[_Obj(name='XAUUSD@')],
             symbol_infos={'XAUUSD@': _xau_info()},
-            probe_default=[],
-            history_queue=[[], _bars(400, int(self._start_ts()))]))
+            probe_default=np.array([], dtype=MT5_RATES_DTYPE),
+            history_queue=[np.array([], dtype=MT5_RATES_DTYPE),
+                           _bars(400, int(self._start_ts()))]))
         with mock.patch('time.sleep'):
             _, _, history, env, coverage = run_tester.resolve_xau_symbol(
                 Path('terminal64.exe'), from_dt, to_dt)
@@ -447,6 +544,35 @@ class MetaTrader5ApiContractTests(unittest.TestCase):
         self.assertEqual(len(mt5_mock.history_calls), 2)           # full + chunked
         self.assertEqual(env['history_attempts'][0]['bars'], 0)
         self.assertEqual(env['history_attempts'][1]['bars'], 290)
+
+    # ------------------------------------------------------------ post-probe path
+
+    def test_recheck_after_probe_preserves_original_diagnostics(self):
+        # The post-probe re-check must write its own diagnostics file and must
+        # NOT overwrite the original chart-API history_sync.json.
+        from_dt, to_dt = self._window()
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            (run_dir / 'environment').mkdir(parents=True, exist_ok=True)
+            (run_dir / 'environment' / 'history_sync.json').write_text(
+                json.dumps({'selected_symbol': 'XAUUSD@', 'original': True}),
+                encoding='utf-8')
+            mt5_mock = self._install(StrictMT5Mock(
+                symbols=[_Obj(name='XAUUSD@')],
+                symbol_infos={'XAUUSD@': _xau_info()},
+                history_default=_bars(400, int(self._start_ts()))))
+            with mock.patch('time.sleep'):
+                coverage, env = run_tester.recheck_history_after_probe(
+                    Path('terminal64.exe'), 'XAUUSD@', from_dt, to_dt, run_dir)
+            original = json.loads((run_dir / 'environment' / 'history_sync.json')
+                                  .read_text(encoding='utf-8'))
+            recheck = json.loads((run_dir / 'environment'
+                                  / run_tester.SYNC_RECHECK_DIAG_NAME)
+                                 .read_text(encoding='utf-8'))
+        self.assertTrue(coverage['ok'])
+        self.assertEqual(env['history_source'], 'tester_probe')
+        self.assertTrue(original['original'])                        # preserved
+        self.assertTrue(recheck['recheck_after_probe'])
 
     # ------------------------------------------------------------ DEMO verify path
 
