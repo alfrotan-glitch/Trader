@@ -19,7 +19,7 @@ echo.
 if "%EXITCODE%"=="0" (
     echo PASS: Validation complete. Upload TRADER_VALIDATION_RESULTS.zip.
 ) else (
-    echo ATTENTION: Validation did not fully complete (status %EXITCODE%).
+    echo ATTENTION: Validation did not fully complete - status %EXITCODE%.
     echo A diagnostic ZIP is still created - upload it to review the evidence.
 )
 echo.
