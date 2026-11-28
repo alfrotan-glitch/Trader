@@ -132,9 +132,15 @@ try {
                 ((Get-Item -LiteralPath $compileLog).LastWriteTime -ge $compileStart.AddSeconds(-3))
     $ex5Fresh = (Test-Path -LiteralPath $binary -PathType Leaf) -and
                 ((Get-Item -LiteralPath $binary).LastWriteTime -ge $compileStart.AddSeconds(-3))
-    if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $binary -PathType Leaf) -or
+    # MetaEditor's CLI exit code is the NUMBER OF FILES COMPILED SUCCESSFULLY, not an error
+    # code: a clean single-file compile returns 1 (a failing file returns 0). It is therefore
+    # recorded as informational evidence only; the verdict comes from the explicit compilation
+    # evidence below. Same handling as tools/install_nyao_diagnostics.ps1.
+    $exitCode = $process.ExitCode
+    Write-Host ('MetaEditor exit code (informational): ' + $exitCode)
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or
         $errorCount -ne 0 -or $warningCount -ne 0 -or -not $logFresh -or -not $ex5Fresh) {
-        throw ("MetaEditor compilation FAILED: exit=" + $process.ExitCode +
+        throw ("MetaEditor compilation FAILED: exit=" + $exitCode +
                ", errors=" + $errorCount + ", warnings=" + $warningCount +
                ", fresh_log=" + $logFresh + ", fresh_ex5=" + $ex5Fresh +
                ". Inspect " + (Join-Path $runDir 'compile.log'))
@@ -160,6 +166,7 @@ try {
         log_fresh = $logFresh
         log_sha256 = $actualLogHash
         ex5_fresh = $ex5Fresh
+        metaeditor_exit_code = $exitCode
     }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText((Join-Path $runDir 'receipt.json'),($receipt | ConvertTo-Json -Depth 3),$utf8)
@@ -170,7 +177,7 @@ try {
     $receiptOk = $false
     try {
         $readBack = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-        $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','log_fresh','log_sha256','ex5_fresh','broker_orders_submitted')
+        $required = @('verdict','source_sha256','ex5_sha256','preset_sha256','upstream_sha256','errors','warnings','log_fresh','log_sha256','ex5_fresh','metaeditor_exit_code','broker_orders_submitted')
         $missing = @($required | Where-Object { -not (Get-Member -InputObject $readBack -Name $_ -ErrorAction SilentlyContinue) })
         $receiptOk = ($readBack.verdict -eq 'SAFETY_FIX_COMPILED_NOT_BACKTESTED_NOT_LIVE_APPROVED') -and
                      ($missing.Count -eq 0) -and
@@ -180,7 +187,8 @@ try {
                      ([int]$readBack.warnings -eq $warningCount) -and
                      ([bool]$readBack.log_fresh -eq $logFresh) -and
                      ([string]$readBack.log_sha256 -eq $actualLogHash) -and
-                     ([bool]$readBack.ex5_fresh -eq $ex5Fresh)
+                     ([bool]$readBack.ex5_fresh -eq $ex5Fresh) -and
+                     ([int]$readBack.metaeditor_exit_code -eq $exitCode)
     } catch { $receiptOk = $false }
     if (-not $receiptOk) { throw ('Compilation receipt does not match the actual artifacts or compile result: ' + $receiptPath) }
     Write-Host ('Valid compilation receipt written: ' + $receiptPath)
