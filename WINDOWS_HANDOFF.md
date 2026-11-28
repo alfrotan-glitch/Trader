@@ -24,9 +24,18 @@ runner itself performs every subsequent check and will report precisely what is 
 1. **Environment** — exactly one MT5 installation detected; safe preflight launch with
    chart EAs disabled (`Enabled=0`, `AllowLiveTrading=0`); DEMO account mode, flat account
    and broker verified via the MetaTrader5 API with bounded retries.
-2. **Symbol** — XAUUSD resolved by exact name **and** contract spec (digits, point, min
-   lot, stop level). Different broker specs are never treated as equivalent: ambiguous
-   specs **BLOCK** the run with full evidence. M5 history must cover the window.
+2. **Symbol + history** — XAUUSD resolved by exact name **and** contract spec (digits,
+   point, min lot, stop level); the previously validated WMMarkets `XAUUSD@` is preferred
+   when available and spec-compatible, and the resolved symbol is explicitly selected with
+   `mt5.symbol_select` before any history request. Different broker specs are never treated
+   as equivalent: ambiguous specs **BLOCK** the run with full evidence. Chart history is
+   synchronized via the official `copy_rates_range` / `copy_rates_from_pos` APIs (UTC
+   datetimes, bounded polling, chunked range requests) and verified with calendar-aware
+   coverage: weekends/holidays never false-fail, genuine missing trading-session data does.
+   If chart-history coverage is still incomplete, ONE isolated tester-only probe run
+   forces the Strategy Tester synchronization, after which coverage is re-verified before
+   any validation run. Full synchronization diagnostics are written to
+   `environment/history_sync.json` immediately, before any BLOCK.
 3. **Compilation** — the corrected EA via the validated fail-closed installer
    (`INSTALL_RISK_SAFETY.bat` engine: 0 errors, 0 warnings, fresh log, fresh EX5,
    receipt cross-checked); the original EA as a **tester-only guarded control** (it cannot
