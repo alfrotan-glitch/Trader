@@ -95,6 +95,7 @@ HISTORY_CHUNK_DAYS = 30            # sub-range chunk size for range requests
 HISTORY_MAX_INTRADAY_GAP_S = 12 * 3600   # >12 h gap inside trading time = missing data
 HISTORY_PROBE_MAX_MINUTES = 15     # bounded tester-only history probe run
 SYNC_DIAG_NAME = 'history_sync.json'
+SYNC_RECHECK_DIAG_NAME = 'history_sync_recheck.json'
 
 PRESETS = {
     'default': ROOT / 'settings' / 'xauusd-default.set',
@@ -218,7 +219,7 @@ def coverage_report(bars, from_ts, to_ts, holidays):
     # 1. Every non-holiday weekday intersecting the window must have bars.
     d = dt.datetime.fromtimestamp(from_ts, dt.timezone.utc).date()
     day_start = dt.datetime.combine(d, dt.time(), tzinfo=dt.timezone.utc).timestamp()
-    while day_start <= to_ts:
+    while day_start < to_ts:
         if not _is_non_trading_day(day_start, holidays):
             if not any(day_start <= t <= day_start + 86400 for t in times):
                 missing_days.append(
@@ -255,13 +256,13 @@ def coverage_report(bars, from_ts, to_ts, holidays):
     }
 
 
-def _write_sync_diag(run_dir, diag):
+def _write_sync_diag(run_dir, diag, name=SYNC_DIAG_NAME):
     """Write the synchronization diagnostics IMMEDIATELY - before any guard abort."""
     if run_dir is None:
         return
     try:
         (run_dir / 'environment').mkdir(parents=True, exist_ok=True)
-        (run_dir / 'environment' / SYNC_DIAG_NAME).write_text(
+        (run_dir / 'environment' / name).write_text(
             json.dumps(diag, indent=2, ensure_ascii=False, default=str) + '\n',
             encoding='utf-8')
     except OSError:
@@ -340,7 +341,8 @@ def _last_error_pair(mt5):
     return [err[0], str(err[1])] if err else None
 
 
-def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
+def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir,
+                        diag_name=SYNC_DIAG_NAME):
     """Bounded, varied chart-history synchronization via the OFFICIAL APIs.
 
     Strategy (each attempt differs - never blind-repeat identical requests):
@@ -348,7 +350,8 @@ def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
       2. bounded polling: full-range request, then chunked sub-range requests
          (the terminal downloads per chunk), then a full-range request again;
       3. calendar-aware coverage verification after each attempt.
-    Returns (bars, coverage, diag). Never fabricates data.
+    Returns (bars, coverage, diag). Never fabricates data. All diagnostic
+    writes use `diag_name` so a re-check never overwrites the original file.
     """
     from_utc, to_utc = as_utc(from_dt), as_utc(to_dt)
     from_ts, to_ts = from_utc.timestamp(), to_utc.timestamp()
@@ -356,18 +359,21 @@ def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
         dt.datetime.fromtimestamp(from_ts, dt.timezone.utc).year,
         dt.datetime.fromtimestamp(to_ts, dt.timezone.utc).year)
     # Stage 1: recent-bar availability probe (most recent bars).
+    # The official API returns a NumPy structured array (or None on error);
+    # never use implicit boolean evaluation on it (ambiguous for >=1 row).
     probe = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M5, 0, HISTORY_PROBE_BARS)
     diag['probes'].append({
         'bars': 0 if probe is None else len(probe),
         'last_bar_utc': (dt.datetime.fromtimestamp(int(probe[-1][0]),
                                                    dt.timezone.utc).strftime('%Y.%m.%d %H:%M')
-                         if probe else None),
+                         if probe is not None and len(probe) > 0 else None),
         'last_error': _last_error_pair(mt5),
     })
-    _write_sync_diag(run_dir, diag)
+    _write_sync_diag(run_dir, diag, diag_name)
     # Stage 2: bounded polling with varied range strategies.
     deadline = time.monotonic() + HISTORY_SYNC_TIMEOUT_S
     bars = None
+    best_bars, best_coverage = None, None
     for attempt in range(1, HISTORY_MAX_ATTEMPTS + 1):
         if attempt == 2:
             bars = _chunked_range_request(mt5, symbol, from_utc, to_utc, diag, attempt)
@@ -376,7 +382,8 @@ def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
             diag['range_requests'].append({'attempt': attempt, 'strategy': 'full_range',
                                            'bars': 0 if bars is None else len(bars),
                                            'last_error': _last_error_pair(mt5)})
-        coverage = coverage_report(bars, from_ts, to_ts, holidays) if bars else None
+        coverage = (coverage_report(bars, from_ts, to_ts, holidays)
+                    if bars is not None and len(bars) > 0 else None)
         if coverage is not None:
             strategy = 'chunked_ranges' if attempt == 2 else 'full_range'
             entry = {'attempt': attempt, 'strategy': strategy,
@@ -386,19 +393,25 @@ def _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir):
                 entry['missing_days'] = coverage['missing_days']
                 entry['missing_gaps'] = coverage['missing_gaps']
             diag['attempts'].append(entry)
-            _write_sync_diag(run_dir, diag)
+            _write_sync_diag(run_dir, diag, diag_name)
+            # Keep the most complete data actually retrieved across attempts.
+            if best_coverage is None or coverage['bar_count'] > best_coverage['bar_count']:
+                best_bars, best_coverage = bars, coverage
             if entry['coverage_ok']:
                 return bars, coverage, diag
         else:
             diag['attempts'].append({'attempt': attempt,
                                      'strategy': 'chunked_ranges' if attempt == 2 else 'full_range',
                                      'bars': 0, 'coverage_ok': False})
-            _write_sync_diag(run_dir, diag)
+            _write_sync_diag(run_dir, diag, diag_name)
         if attempt < HISTORY_MAX_ATTEMPTS and time.monotonic() < deadline:
             time.sleep(HISTORY_SYNC_POLL_S)
-    coverage = coverage_report(bars, from_ts, to_ts, holidays) if bars else {
-        'ok': False, 'bar_count': 0, 'first_bar_utc': None, 'last_bar_utc': None,
-        'first_bar_ts': None, 'last_bar_ts': None, 'missing_days': [], 'missing_gaps': []}
+    if best_coverage is not None:
+        bars, coverage = best_bars, best_coverage
+    else:
+        coverage = {
+            'ok': False, 'bar_count': 0, 'first_bar_utc': None, 'last_bar_utc': None,
+            'first_bar_ts': None, 'last_bar_ts': None, 'missing_days': [], 'missing_gaps': []}
     diag['last_error'] = _last_error_pair(mt5)
     return bars, coverage, diag
 
@@ -420,7 +433,7 @@ def _chunked_range_request(mt5, symbol, from_utc, to_utc, diag, attempt):
             'chunk_to_utc': dt.datetime.fromtimestamp(stop, dt.timezone.utc).strftime('%Y.%m.%d %H:%M'),
             'bars': 0 if bars is None else len(bars),
             'last_error': _last_error_pair(mt5)})
-        if bars:
+        if bars is not None and len(bars) > 0:
             for b in bars:
                 t = int(b[0])
                 if t not in seen:
@@ -527,7 +540,8 @@ def resolve_xau_symbol(terminal, from_dt, to_dt, run_dir=None):
         #    never blind-repeat requests that exceed it).
         terminal_info = mt5.terminal_info()
         diag['terminal'] = {
-            'max_bars': int(getattr(terminal_info, 'maxbars', -1)) if terminal_info else None,
+            'max_bars': int(getattr(terminal_info, 'maxbars', -1))
+                        if terminal_info is not None else None,
         }
         _write_sync_diag(run_dir, diag)
         # 3. Synchronize chart history (probe, poll, varied range strategies).
@@ -623,8 +637,11 @@ def recheck_history_after_probe(terminal, symbol, from_dt, to_dt, run_dir):
                 'requested_window_utc': [f'{as_utc(from_dt):%Y.%m.%d %H:%M}',
                                          f'{as_utc(to_dt):%Y.%m.%d %H:%M}'],
                 'attempts': [], 'probes': [], 'range_requests': [], 'last_error': None}
-        bars, coverage, diag = _sync_chart_history(mt5, symbol, from_dt, to_dt, diag, run_dir)
-        _write_sync_diag(run_dir, diag)
+        bars, coverage, diag = _sync_chart_history(
+            mt5, symbol, from_dt, to_dt, diag, run_dir, SYNC_RECHECK_DIAG_NAME)
+        # Preserve the original chart-API diagnostics: the recheck writes its
+        # own file instead of overwriting environment/history_sync.json.
+        _write_sync_diag(run_dir, diag, SYNC_RECHECK_DIAG_NAME)
         env = {
             'history_bars_m5': coverage['bar_count'],
             'history_first_bar_utc': coverage['first_bar_utc'],
@@ -870,6 +887,11 @@ def run(args):
             state['environment'] = env
             if was_running and not auto_started:
                 reopen_terminal(terminal)
+            # Re-verify DEMO safety (connectivity, DEMO mode, flat account)
+            # after the terminal restart before proceeding.
+            login, server = verify_demo_after_autostart(terminal, data, auto_started)
+            state['demo_verified_after_probe'] = True
+            note('  PASS: DEMO account re-verified after the history probe.')
             coverage, env_update = recheck_history_after_probe(
                 terminal, symbol, from_dt, to_dt, run_dir)
             env.update(env_update)
@@ -883,8 +905,9 @@ def run(args):
                 raise GuardFailure(
                     'XAUUSD M5 history could not be synchronized even after the '
                     'isolated tester-only probe; missing days=%s, missing gaps=%s; '
-                    'full diagnostics in environment/%s'
-                    % (coverage['missing_days'], coverage['missing_gaps'], SYNC_DIAG_NAME))
+                    'full diagnostics in environment/%s and environment/%s'
+                    % (coverage['missing_days'], coverage['missing_gaps'],
+                       SYNC_DIAG_NAME, SYNC_RECHECK_DIAG_NAME))
 
         note('[7/8] Running the validation matrix (tester-only, /config, ShutdownTerminal)...')
         if not close_terminal(terminal, wait_s=120):
