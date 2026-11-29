@@ -25,6 +25,6 @@ __pycache__/
 TRADER_VALIDATION_RESULTS.zip
 NYAO_STOP_RECOVERY_EVIDENCE_*.zip
 
-# Local generated research reports and evidence
-/reports/
+# Local generated research evidence ZIPs (the historical reports/ evidence
+# base is tracked; only generated upload artifacts are ignored)
 /TRADER_ROBUSTNESS_RESULTS.zip
