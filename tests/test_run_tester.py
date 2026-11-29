@@ -1,19 +1,34 @@
 """Contract tests for the TRADER one-click validation runner (RUN_TESTER.bat).
 
-Static source contract only - these do not run MetaTrader. They lock in the
+Mostly static source contract - these do not run MetaTrader. They lock in the
 one-click entry point, the reuse of the validated components, the safety fences,
 the /config hang root-cause handling, spec-aware symbol resolution, the
 PASS/FAIL/BLOCKED no-fabrication rule, and the required comparison matrix.
+
+Includes a functional test of run_threshold_experiment() that executes it with
+a mocked execute_run(), verifying required keys, baseline reuse, monthly
+comparisons and JSON output without touching MetaTrader.
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import py_compile
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 BAT = ROOT / "RUN_TESTER.bat"
 RUNNER = ROOT / "tools" / "run_tester.py"
+
+_TOOLS = ROOT / "tools"
+if str(_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_TOOLS))
+
+import run_tester  # noqa: E402
 
 
 class TestRunTesterOneClick(unittest.TestCase):
@@ -178,6 +193,147 @@ class TestRunTesterOneClick(unittest.TestCase):
         # The canonical profile is untouched.
         self.assertIn("MinBuySignalScore=5.0",
                       (ROOT / "settings" / "xauusd-default.set").read_text(encoding="utf-8"))
+
+    def _fake_metrics(self, net, gp, gl, trades, dd):
+        return {'net': net, 'gross_profit': gp, 'gross_loss': gl,
+                'trades': trades, 'wins': trades // 2, 'losses': trades - trades // 2,
+                'dd_pct': dd, 'quality': '100%', 'tested_range': 'M5'}
+
+    def test_run_threshold_experiment_executes_with_mocked_execute_run(self):
+        """Functional test: run_threshold_experiment() with mocked execute_run().
+
+        Verifies the full-window thr60 run carries a required 'key' (the runtime
+        defect), baseline reuse (parity_corrected not re-run for thr50 full),
+        monthly comparisons run both thresholds, and JSON output is written.
+        """
+        from_dt = dt.datetime(2026, 8, 1)
+        to_dt = dt.datetime(2026, 11, 1)
+        stamp = '20261129_000000_000'
+        state = {'tests': {}}
+        notes = []
+        baseline_results = {
+            'parity_corrected': {
+                'metrics': self._fake_metrics(113.34, 500.0, -463.32, 202, 9.82)}
+        }
+        # Mock execute_run: every call returns a fresh record; capture the run
+        # dicts it was given so we can assert required keys.
+        captured_runs = []
+
+        def fake_execute_run(terminal, data, run, run_dir, stamp_, args, symbol,
+                             login, server, frm, to, attempt=1):
+            captured_runs.append(dict(run))
+            # Distinguish the full-window thr60 run from monthly runs by key.
+            metrics = self._fake_metrics(200.0, 600.0, -400.0, 150, 8.0)
+            record = {'report': f"TRADER_VAL_{run['key'].upper()}_{stamp_}",
+                      'report_path': '/tmp/x.htm', 'metrics': metrics,
+                      'inputs': {}}
+            return record, 'ok'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            with mock.patch.object(run_tester, 'execute_run',
+                                   side_effect=fake_execute_run):
+                entry = run_tester.run_threshold_experiment(
+                    'term', 'data', run_dir, stamp, None, 'XAUUSD@',
+                    1, 'server', from_dt, to_dt, notes.append, state,
+                    baseline_results)
+
+            # 1. Every run dict passed to execute_run has the required 'key'.
+            for run in captured_runs:
+                self.assertIn('key', run, f"run dict missing required key: {run}")
+
+            # 2. Baseline reuse: thr50 full-window is NOT re-run (no thr50 run
+            #    with the full-window date range); thr60 full-window IS run once.
+            thr60_full = [r for r in captured_runs
+                          if r['key'] == 'thr60' and r.get('preset') == 'threshold60']
+            self.assertEqual(len(thr60_full), 1)
+            # No bare 'thr50' key executed (its full-window side is the baseline).
+            self.assertFalse(any(r['key'] == 'thr50' for r in captured_runs))
+            # thr50_full in the entry came from the baseline, not a fresh run.
+            self.assertIn('thr50_full', entry)
+            self.assertEqual(entry['thr50_full']['net'], 113.34)
+
+            # 3. Monthly comparisons: each month ran BOTH thresholds fresh.
+            months = [w[0] for w in run_tester.monthly_windows(from_dt, to_dt)]
+            self.assertEqual(months, ['2026.08', '2026.09', '2026.10'])
+            for label in months:
+                self.assertIn(label, entry['periods'])
+                row = entry['periods'][label]
+                self.assertIn('thr50', row)
+                self.assertIn('thr60', row)
+                self.assertNotIn('status', row['thr50'])
+                self.assertNotIn('status', row['thr60'])
+            # Monthly runs carry keys derived from label + threshold.
+            for r in captured_runs:
+                if r['key'] not in ('thr60',):
+                    self.assertRegex(r['key'], r'^thr(50|60)_2026\d{2}$')
+
+            # 4. Full-window comparison metrics present; verdict PASS.
+            self.assertEqual(entry['verdict'], 'PASS')
+            self.assertIn('a', entry)
+            self.assertIn('b', entry)
+            self.assertEqual(entry['a']['trades'], 202)
+            self.assertEqual(entry['b']['trades'], 150)
+
+            # 5. JSON output written with full_window, periods, verdict.
+            out = run_dir / 'threshold_experiment' / 'comparison.json'
+            self.assertTrue(out.is_file())
+            data = json.loads(out.read_text(encoding='utf-8'))
+            self.assertIn('full_window', data)
+            self.assertIn('thr50_full', data['full_window'])
+            self.assertIn('thr60_full', data['full_window'])
+            self.assertIn('periods', data)
+            self.assertEqual(data['verdict'], 'PASS')
+            self.assertEqual(data['periods']['2026.08']['thr50']['trades'], 150)
+
+    def test_run_threshold_experiment_reports_incomplete_monthly_as_partial(self):
+        """An incomplete monthly comparison is reported PARTIAL, not PASS."""
+        from_dt = dt.datetime(2026, 8, 1)
+        to_dt = dt.datetime(2026, 11, 1)
+        state = {'tests': {}}
+        baseline_results = {
+            'parity_corrected': {
+                'metrics': self._fake_metrics(113.34, 500.0, -463.32, 202, 9.82)}
+        }
+
+        def fake_execute_run(terminal, data, run, run_dir, stamp_, args, symbol,
+                             login, server, frm, to, attempt=1):
+            # The first monthly thr50 run (2026.08) fails -> no fresh report.
+            if run['key'] == 'thr50_202608':
+                return None, 'no_report'
+            metrics = self._fake_metrics(200.0, 600.0, -400.0, 150, 8.0)
+            return ({'report': 'x', 'report_path': '/tmp/x.htm',
+                     'metrics': metrics, 'inputs': {}}, 'ok')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            with mock.patch.object(run_tester, 'execute_run',
+                                   side_effect=fake_execute_run):
+                entry = run_tester.run_threshold_experiment(
+                    'term', 'data', run_dir, 'stamp', None, 'XAUUSD@',
+                    1, 'server', from_dt, to_dt, lambda m: None, state,
+                    baseline_results)
+            self.assertEqual(entry['verdict'], 'PARTIAL')
+            self.assertIn('2026.08', entry['incomplete_periods'])
+            # Full-window is still complete (baseline reused + thr60 ran).
+            self.assertIn('thr50_full', entry)
+            self.assertIn('thr60_full', entry)
+
+    def test_monthly_windows_never_start_before_requested_start(self):
+        """The first monthly window starts exactly at from_dt, never before."""
+        # Mid-month start: the first window must begin at from_dt, not the
+        # first of that month.
+        from_dt = dt.datetime(2026, 8, 15, 0, 0)
+        to_dt = dt.datetime(2026, 10, 15, 0, 0)
+        windows = run_tester.monthly_windows(from_dt, to_dt)
+        self.assertTrue(windows)
+        first_label, first_start, first_end = windows[0]
+        self.assertEqual(first_start, from_dt)
+        self.assertGreaterEqual(first_start, from_dt)
+        # A clean month-boundary start still yields a full month first.
+        w2 = run_tester.monthly_windows(dt.datetime(2026, 8, 1), dt.datetime(2026, 11, 1))
+        self.assertEqual(w2[0][0], '2026.08')
+        self.assertEqual(w2[0][1], dt.datetime(2026, 8, 1))
 
 
 if __name__ == "__main__":
