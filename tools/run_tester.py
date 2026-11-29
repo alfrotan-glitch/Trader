@@ -667,15 +667,18 @@ def monthly_windows(from_dt, to_dt):
 
     The threshold experiment runs both configurations in each period so the
     comparison is made across separate chronological periods, never on one
-    aggregate alone. Returns a list of (label, start, end) datetimes.
+    aggregate alone. The FIRST window starts exactly at from_dt (never before
+    the requested start date); each subsequent window starts at a calendar
+    month boundary. Returns a list of (label, start, end) datetimes.
     """
     windows = []
-    cur = from_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    cur = from_dt
     while cur < to_dt:
+        label = cur.strftime('%Y.%m')
         nxt = (cur.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
         if nxt > to_dt:
             nxt = to_dt
-        windows.append((cur.strftime('%Y.%m'), cur, nxt))
+        windows.append((label, cur, nxt))
         cur = nxt
     if not windows:
         windows.append((from_dt.strftime('%Y.%m'), from_dt, to_dt))
@@ -719,9 +722,9 @@ def run_threshold_experiment(terminal, data, run_dir, stamp, args, symbol,
     never promoted without evidence.
     """
     runs = {
-        'thr50': {'expert': CORRECTED_EXPERT, 'preset': 'default',
+        'thr50': {'key': 'thr50', 'expert': CORRECTED_EXPERT, 'preset': 'default',
                   'deposit': HEALTHY_DEPOSIT, 'label': 'Threshold 5.0 (canonical)'},
-        'thr60': {'expert': CORRECTED_EXPERT, 'preset': 'threshold60',
+        'thr60': {'key': 'thr60', 'expert': CORRECTED_EXPERT, 'preset': 'threshold60',
                   'deposit': HEALTHY_DEPOSIT, 'label': 'Threshold 6.0 (research trial)'},
     }
     entry = {'label': 'Entry score threshold 5.0 vs 6.0 (separate periods)'}
@@ -769,9 +772,23 @@ def run_threshold_experiment(terminal, data, run_dir, stamp, args, symbol,
     entry['periods'] = per_period
     ma = entry.get('thr50_full')
     mb = entry.get('thr60_full')
-    if not isinstance(ma, dict) or 'status' in ma or not isinstance(mb, dict) or 'status' in mb:
+    full_ok = (isinstance(ma, dict) and 'status' not in ma
+               and isinstance(mb, dict) and 'status' not in mb)
+    # Incomplete monthly comparisons (a side missing its fresh report) are
+    # reported as PARTIAL; a missing full-window side is BLOCKED.
+    incomplete_periods = [label for label, row in per_period.items()
+                          if any('status' in row.get(k, {}) for k in ('thr50', 'thr60'))]
+    entry['incomplete_periods'] = incomplete_periods
+    if not full_ok:
         entry['verdict'] = 'BLOCKED'
-        entry['detail'] = 'a threshold side did not produce a fresh report'
+        entry['detail'] = 'a full-window threshold side did not produce a fresh report'
+    elif incomplete_periods:
+        entry['a'] = ma
+        entry['b'] = mb
+        entry['verdict'] = 'PARTIAL'
+        entry['detail'] = (
+            'full-window comparison complete; incomplete monthly period(s): '
+            + ', '.join(incomplete_periods))
     else:
         entry['a'] = ma
         entry['b'] = mb
