@@ -143,6 +143,42 @@ class TestRunTesterOneClick(unittest.TestCase):
         self.assertNotIn("VENDOR.write_text", text)
         self.assertNotIn("shutil.copy2(VENDOR", text)
 
+    def test_threshold_experiment_is_single_variable_and_research_only(self):
+        # The ONE meaningful experiment: entry score threshold 5.0 vs 6.0.
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("run_threshold_experiment", text)
+        self.assertIn("'threshold60'", text)
+        self.assertIn("'threshold_50_vs_60'", text)
+        # Comparison numbers: net profit, profit factor, drawdown, expectancy, trades.
+        self.assertIn("threshold_metrics", text)
+        # The threshold trial is reported evidence, not a gate on the verdict.
+        self.assertIn("'threshold_50_vs_60'", text)
+        # Separate chronological periods, not one aggregate.
+        self.assertIn("monthly_windows", text)
+        # The full-window 5.0 side REUSES the existing identical baseline
+        # (parity_corrected) instead of a redundant re-run; monthly tests stay
+        # separate from the continuous-capital result.
+        self.assertIn("baseline_results.get('parity_corrected')", text)
+        self.assertIn("reused identical baseline", text)
+        # The trial preset is registered and installed byte-exact like the others.
+        self.assertIn("'threshold60': ROOT / 'research' / 'threshold_experiment'", text)
+
+        # The trial preset differs from the canonical default in EXACTLY the two
+        # threshold lines (the single logical variable); comments are ignored.
+        def inputs(path):
+            return [ln for ln in path.read_text(encoding="utf-8-sig").splitlines()
+                    if ln.strip() and not ln.lstrip().startswith(";")]
+        canon = inputs(ROOT / "settings" / "xauusd-default.set")
+        trial = inputs(ROOT / "research" / "threshold_experiment"
+                       / "Trader_THRESHOLD_60_FIXED001.set")
+        diff = [(a, b) for a, b in zip(canon, trial) if a != b]
+        self.assertEqual(len(diff), 2, f"trial preset must differ in exactly 2 lines: {diff}")
+        self.assertEqual(diff, [("MinBuySignalScore=5.0", "MinBuySignalScore=6.0"),
+                                ("MinSellSignalScore=5.0", "MinSellSignalScore=6.0")])
+        # The canonical profile is untouched.
+        self.assertIn("MinBuySignalScore=5.0",
+                      (ROOT / "settings" / "xauusd-default.set").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

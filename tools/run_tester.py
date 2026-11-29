@@ -102,12 +102,14 @@ PRESETS = {
     'conservative': ROOT / 'settings' / 'xauusd-conservative.set',
     'er00': ROOT / 'research' / 'entry_quality' / 'Trader_ENTRY_GATE_FIXED001.set',
     'er015': ROOT / 'research' / 'fresh_entry' / 'Trader_FRESH_ER015_FIXED001.set',
+    'threshold60': ROOT / 'research' / 'threshold_experiment' / 'Trader_THRESHOLD_60_FIXED001.set',
 }
 PRESET_INSTALL_NAMES = {
     'default': 'Trader_VAL_DEFAULT.set',
     'conservative': 'Trader_VAL_CONSERVATIVE.set',
     'er00': 'Trader_VAL_ER00.set',
     'er015': 'Trader_VAL_ER015.set',
+    'threshold60': 'Trader_VAL_THRESHOLD60.set',
 }
 
 
@@ -660,6 +662,143 @@ def recheck_history_after_probe(terminal, symbol, from_dt, to_dt, run_dir):
 
 # --------------------------------------------------------------------------- tester runs
 
+def monthly_windows(from_dt, to_dt):
+    """Split [from_dt, to_dt) into separate calendar-month windows.
+
+    The threshold experiment runs both configurations in each period so the
+    comparison is made across separate chronological periods, never on one
+    aggregate alone. Returns a list of (label, start, end) datetimes.
+    """
+    windows = []
+    cur = from_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    while cur < to_dt:
+        nxt = (cur.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+        if nxt > to_dt:
+            nxt = to_dt
+        windows.append((cur.strftime('%Y.%m'), cur, nxt))
+        cur = nxt
+    if not windows:
+        windows.append((from_dt.strftime('%Y.%m'), from_dt, to_dt))
+    return windows
+
+
+def threshold_metrics(m):
+    """The five comparison numbers for one run's parsed metrics.
+
+    net profit, profit factor, drawdown %, expectancy $/trade, trade count.
+    Profit factor is gross profit / |gross loss|; expectancy is net / trades.
+    """
+    gp = m['gross_profit']; gl = m['gross_loss']
+    trades = m['trades']
+    pf = (gp / -gl) if (gl < 0 and trades) else (float('inf') if (gp > 0 and trades) else 0.0)
+    exp = (m['net'] / trades) if trades else 0.0
+    return {'net': m['net'], 'pf': pf, 'dd_pct': m['dd_pct'],
+            'expectancy': exp, 'trades': trades}
+
+
+def run_threshold_experiment(terminal, data, run_dir, stamp, args, symbol,
+                             login, server, from_dt, to_dt, note, state,
+                             baseline_results):
+    """ONE meaningful experiment: entry score threshold 5.0 vs 6.0.
+
+    Continuous-capital full-window comparison REUSES the existing identical
+    baseline evidence: the matrix's parity_corrected run is the corrected EA on
+    the canonical default profile (threshold 5.0) over the full window with
+    continuous capital, so the 5.0 side is not re-run. Only the 6.0 trial is
+    run over the full window. The two sides are then compared on net profit,
+    profit factor, drawdown, expectancy and trade count.
+
+    Separate chronological periods are kept SEPARATE from the continuous-capital
+    result: each calendar month runs BOTH thresholds fresh (continuous capital
+    within each month), so the period-by-period comparison is independent of the
+    full-window run.
+
+    Both configurations use the corrected EA; only MinBuySignalScore /
+    MinSellSignalScore differ. Reuses execute_run and parse_report - no new
+    platform. Live trading stays disabled; the trial is research-only and is
+    never promoted without evidence.
+    """
+    runs = {
+        'thr50': {'expert': CORRECTED_EXPERT, 'preset': 'default',
+                  'deposit': HEALTHY_DEPOSIT, 'label': 'Threshold 5.0 (canonical)'},
+        'thr60': {'expert': CORRECTED_EXPERT, 'preset': 'threshold60',
+                  'deposit': HEALTHY_DEPOSIT, 'label': 'Threshold 6.0 (research trial)'},
+    }
+    entry = {'label': 'Entry score threshold 5.0 vs 6.0 (separate periods)'}
+    results = {}
+    per_period = {}
+    # Continuous-capital full-window comparison: REUSE the existing identical
+    # 5.0 baseline (parity_corrected); run only the 6.0 trial side.
+    baseline = baseline_results.get('parity_corrected')
+    if baseline is None:
+        entry['thr50_full'] = {'status': 'missing_baseline'}
+    else:
+        entry['thr50_full'] = threshold_metrics(baseline['metrics'])
+        note('  threshold full-window thr50: reused identical baseline '
+             '(parity_corrected), not re-run')
+    record, status = execute_run(terminal, data, runs['thr60'], run_dir, stamp, args,
+                                 symbol, login, server, from_dt, to_dt)
+    if status != 'ok' and status in ('timeout', 'no_report'):
+        record, status = execute_run(terminal, data, runs['thr60'], run_dir, stamp, args,
+                                     symbol, login, server, from_dt, to_dt, attempt=2)
+    results['thr60'] = record
+    entry['thr60_full'] = (threshold_metrics(record['metrics']) if record
+                           else {'status': status})
+    note(f'  threshold full-window thr60: '
+         f'{"ok" if record else status}')
+    # Separate chronological periods (kept separate from continuous-capital):
+    # each month runs BOTH thresholds fresh.
+    for label, p_from, p_to in monthly_windows(from_dt, to_dt):
+        period_row = {}
+        for key, run in runs.items():
+            # The report-name regex allows only [A-Za-z0-9_]; strip the dot
+            # from the period label (2026.08 -> 202608) so the key is safe.
+            rkey = f'{key}_{label.replace(".", "")}'
+            prun = dict(run, key=rkey)
+            record, status = execute_run(terminal, data, prun, run_dir, stamp, args,
+                                         symbol, login, server, p_from, p_to)
+            if status != 'ok' and status in ('timeout', 'no_report'):
+                record, status = execute_run(terminal, data, prun, run_dir, stamp, args,
+                                             symbol, login, server, p_from, p_to, attempt=2)
+            results[rkey] = record
+            period_row[key] = (threshold_metrics(record['metrics']) if record
+                               else {'status': status})
+            note(f'  threshold {label} {key}: '
+                 f'{"ok" if record else status}')
+        per_period[label] = period_row
+    entry['periods'] = per_period
+    ma = entry.get('thr50_full')
+    mb = entry.get('thr60_full')
+    if not isinstance(ma, dict) or 'status' in ma or not isinstance(mb, dict) or 'status' in mb:
+        entry['verdict'] = 'BLOCKED'
+        entry['detail'] = 'a threshold side did not produce a fresh report'
+    else:
+        entry['a'] = ma
+        entry['b'] = mb
+        entry['verdict'] = 'PASS'
+        entry['detail'] = (
+            'both thresholds ran under identical conditions; metrics are historical '
+            'evidence - 5.0: {a_trades} trades net {a_net:.2f} '
+            'PF {a_pf:.2f} DD {a_dd:.1f}% exp {a_exp:.2f} | '
+            '6.0: {b_trades} trades net {b_net:.2f} '
+            'PF {b_pf:.2f} DD {b_dd:.1f}% exp {b_exp:.2f}').format(
+                a_trades=ma['trades'], a_net=ma['net'], a_pf=ma['pf'],
+                a_dd=ma['dd_pct'], a_exp=ma['expectancy'],
+                b_trades=mb['trades'], b_net=mb['net'], b_pf=mb['pf'],
+                b_dd=mb['dd_pct'], b_exp=mb['expectancy'])
+    # Persist the full comparison for the evidence ZIP.
+    out = run_dir / 'threshold_experiment'
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'comparison.json').write_text(
+        json.dumps({'full_window': {k: v for k, v in entry.items()
+                                    if k in ('thr50_full', 'thr60_full')},
+                    'periods': per_period, 'verdict': entry['verdict'],
+                    'detail': entry['detail']}, indent=2, ensure_ascii=False) + '\n',
+        encoding='utf-8')
+    state['tests']['threshold_50_vs_60'] = entry
+    return entry
+
+
 def build_matrix(symbol):
     """The required validation runs. Comparisons keep identical conditions on
     both sides; only the documented single variable changes."""
@@ -926,6 +1065,10 @@ def run(args):
             results[run['key']] = record
             note(f'  [{i}/8] {run["key"]}: {verdict} - {detail}')
 
+        note('[7b/8] Threshold experiment: entry score 5.0 vs 6.0 (separate periods)...')
+        run_threshold_experiment(terminal, data, run_dir, stamp, args, symbol,
+                                 login, server, from_dt, to_dt, note, state, results)
+
         note('[8/8] Comparing results and writing the evidence package...')
         parity = compare_parity(results, state)
         er = compare_pair(results, 'er00', 'er015', state,
@@ -1063,8 +1206,11 @@ def compare_pair(results, key_a, key_b, state, ignore, label):
 def summarize(state, results, parity, er, prof):
     tests = state['tests']
     # The fail-open defect demonstration is evidence about the ORIGINAL EA, not a
-    # gate on the corrected EA: it never blocks the overall verdict.
-    gates = {k: t for k, t in tests.items() if k != 'defect_original_small'}
+    # gate on the corrected EA: it never blocks the overall verdict. The
+    # threshold experiment is research-only comparison evidence; it is reported
+    # but does not gate the core validation verdict.
+    gates = {k: t for k, t in tests.items()
+             if k not in ('defect_original_small', 'threshold_50_vs_60')}
     if any(t['verdict'] == 'FAIL' for t in gates.values()):
         state['verdict'] = 'FAILED_CLOSED__HISTORICAL_RESEARCH_ONLY__LIVE_LOCKED'
     elif any(t['verdict'] == 'BLOCKED' for t in tests.values()):
@@ -1109,6 +1255,8 @@ def write_summary(run_dir, state, results):
               f'{state["tests"].get("parity", {}).get("detail", "")}',
               f'- ER0.00 vs ER0.15: **{state["tests"].get("er00_vs_er015", {}).get("verdict", "n/a")}**',
               f'- Default vs conservative: **{state["tests"].get("parity_corrected_vs_prof_conservative", {}).get("verdict", "n/a")}**',
+              f'- Threshold 5.0 vs 6.0: **{state["tests"].get("threshold_50_vs_60", {}).get("verdict", "n/a")}** - '
+              f'{state["tests"].get("threshold_50_vs_60", {}).get("detail", "")}',
               '', '## Recommendation', '', state.get('recommendation', 'n/a'), '']
     if state['errors']:
         lines += ['', '## Errors', ''] + [f'- {e}' for e in state['errors']]
