@@ -23,5 +23,8 @@ __pycache__/
 
 # One-click validation / evidence ZIPs (generated upload artifacts)
 TRADER_VALIDATION_RESULTS.zip
-TRADER_ROBUSTNESS_RESULTS.zip
 NYAO_STOP_RECOVERY_EVIDENCE_*.zip
+
+# Local generated research reports and evidence
+/reports/
+/TRADER_ROBUSTNESS_RESULTS.zip
